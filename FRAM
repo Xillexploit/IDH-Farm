@@ -19,6 +19,8 @@ local HttpService       = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService   = game:GetService("TeleportService")
 local CoreGui           = game:GetService("CoreGui")
+local StarterGui        = game:GetService("StarterGui")
+local GroupService      = game:GetService("GroupService")
 
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then return end
@@ -48,8 +50,9 @@ for _, container in ipairs({ PlayerGui, getGuiParent() }) do
     end
 end
 
+-- Pastikan state Swimming selalu aktif agar karakter bisa berenang normal
 pcall(function()
-    Humanoid:SetStateEnabled(Enum.HumanoidStateType.Swimming, false)
+    Humanoid:SetStateEnabled(Enum.HumanoidStateType.Swimming, true)
 end)
 
 -- Resolusi Remote & Folder Map secara aman (non-blocking, support Remotes & Events legacy)
@@ -83,6 +86,11 @@ local Config = {
     ZoneRadius         = 52.0,
     FileName           = "XillHub_MiningConfig.json",
     LegacyFileName     = "BrahamMining_Config.json",
+    AdminGroupId       = 13301770,
+    AdminMinRank       = 100,   -- Sponsored (100) .. Holder (255)
+    EspMaxDistRef      = 300,
+    EspMinTransp       = 0.10,  -- Pekat saat jauh
+    EspMaxTransp       = 0.40,  -- Lebih tipis saat dekat
 }
 
 local State = {
@@ -114,6 +122,23 @@ local State = {
     rejoined             = false,
     rejoinCooldownUntil  = 0,
     unloading            = false,
+
+    -- Live Group Admin ESP State
+    espEnabled           = true,
+    autoKickAdmin        = false,
+    espObjects           = {},
+    espPlayerConns       = {},
+    espNotified          = {},
+    espRoleCache         = {},
+    espWebSyncedCount    = 0,
+    espDetectedCount     = 0,
+    espSyncTask          = nil,
+
+    -- GUI Settings State
+    uiScaleVal           = 1.0,
+    miniSize             = 58,
+    cardTransp           = 0.48,
+    bgPhotoEnabled       = true,
 
     connections          = {},
     fishTask             = nil,
@@ -167,7 +192,16 @@ local TW = {
     }),
 }
 
-local UI = {}
+local UI = {
+    glassSurfaces = {},
+}
+
+local function registerGlassSurface(inst, offset)
+    if inst then
+        table.insert(UI.glassSurfaces, { obj = inst, offset = offset or 0 })
+    end
+    return inst
+end
 
 local function trackConn(conn)
     table.insert(State.connections, conn)
@@ -213,13 +247,25 @@ local function saveConfig()
                     count += 1
                 end
             end
-            writefile(Config.FileName, HttpService:JSONEncode(list))
+            local payload = {
+                unhitRocks = list,
+                ui = {
+                    uiScale        = State.uiScaleVal,
+                    miniSize       = State.miniSize,
+                    cardTransp     = State.cardTransp,
+                    bgPhotoEnabled = State.bgPhotoEnabled,
+                    sfxEnabled     = State.sfxEnabled,
+                    espEnabled     = State.espEnabled,
+                    autoKickAdmin  = State.autoKickAdmin,
+                },
+            }
+            writefile(Config.FileName, HttpService:JSONEncode(payload))
         end
     end)
     return count
 end
 
-local function loadConfig()
+local function loadConfig(applyUi)
     local count = 0
     pcall(function()
         if isfile and readfile then
@@ -228,11 +274,27 @@ local function loadConfig()
                 or nil
             if targetFile then
                 local raw = readfile(targetFile)
-                local list = HttpService:JSONDecode(raw)
-                if typeof(list) == "table" then
-                    for _, key in ipairs(list) do
-                        State.unhitRocks[key] = true
-                        count += 1
+                local decoded = HttpService:JSONDecode(raw)
+                if typeof(decoded) == "table" then
+                    local rockList = (typeof(decoded.unhitRocks) == "table") and decoded.unhitRocks or decoded
+                    for _, key in ipairs(rockList) do
+                        if type(key) == "string" then
+                            State.unhitRocks[key] = true
+                            count += 1
+                        end
+                    end
+                    if typeof(decoded.ui) == "table" then
+                        local u = decoded.ui
+                        if type(u.uiScale) == "number" then State.uiScaleVal = math.clamp(u.uiScale, 0.70, 1.35) end
+                        if type(u.miniSize) == "number" then State.miniSize = math.clamp(math.floor(u.miniSize + 0.5), 44, 84) end
+                        if type(u.cardTransp) == "number" then State.cardTransp = math.clamp(u.cardTransp, 0.15, 0.85) end
+                        if type(u.bgPhotoEnabled) == "boolean" then State.bgPhotoEnabled = u.bgPhotoEnabled end
+                        if type(u.sfxEnabled) == "boolean" then State.sfxEnabled = u.sfxEnabled end
+                        if type(u.espEnabled) == "boolean" then State.espEnabled = u.espEnabled end
+                        if type(u.autoKickAdmin) == "boolean" then State.autoKickAdmin = u.autoKickAdmin end
+                        if applyUi and UI.syncAllSettings then
+                            UI.syncAllSettings()
+                        end
                     end
                 end
             end
@@ -240,6 +302,8 @@ local function loadConfig()
     end)
     return count
 end
+
+loadConfig(false)
 
 -- =====================================================
 -- UTILITAS: RADAR, REJOIN, ANTI-AFK
@@ -610,7 +674,7 @@ end
 -- =====================================================
 -- SHELL, HEADER & TAB BAR
 -- =====================================================
-local tabNames = { "MINING", "FISHING", "SAFETY" }
+local tabNames = { "MINING", "FISHING", "SAFETY", "SETTINGS" }
 local tabButtons = {}
 local tabPages = {}
 local activeTab = "MINING"
@@ -660,11 +724,13 @@ do
         bgScrim.Name = "BgScrim"
         bgScrim.Size = UDim2.fromScale(1, 1)
         bgScrim.BackgroundColor3 = Color3.fromRGB(10, 13, 20)
-        bgScrim.BackgroundTransparency = 0.42
+        bgScrim.BackgroundTransparency = math.clamp(State.cardTransp - 0.06, 0.15, 0.85)
         bgScrim.BorderSizePixel = 0
         bgScrim.ZIndex = 2
         bgScrim.Parent = panel
         addCorner(bgScrim, 18)
+        UI.bgScrim = bgScrim
+        registerGlassSurface(bgScrim, -0.06)
 
         local scrimGrad = Instance.new("UIGradient")
         scrimGrad.Rotation = 90
@@ -696,10 +762,10 @@ do
     topRim.Parent = panel
 
     local uiScale = Instance.new("UIScale")
-    uiScale.Scale = 0.90
+    uiScale.Scale = State.uiScaleVal * 0.90
     uiScale.Parent = frame
     UI.uiScale = uiScale
-    TweenService:Create(uiScale, TweenInfo.new(0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+    TweenService:Create(uiScale, TweenInfo.new(0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = State.uiScaleVal }):Play()
     playSfx("open")
 
     -- Header (Drag Handle)
@@ -707,11 +773,12 @@ do
     hdr.Name = "Header"
     hdr.Size = UDim2.new(1, 0, 0, TW.HEADER_H)
     hdr.BackgroundColor3 = Color3.fromRGB(14, 17, 24)
-    hdr.BackgroundTransparency = 0.52
+    hdr.BackgroundTransparency = math.clamp(State.cardTransp + 0.04, 0.15, 0.88)
     hdr.BorderSizePixel = 0
     hdr.Active = true
     hdr.ZIndex = 4
     hdr.Parent = panel
+    registerGlassSurface(hdr, 0.04)
 
     local hdrBadge = Instance.new("Frame")
     hdrBadge.Size = UDim2.fromOffset(24, 24)
@@ -770,18 +837,27 @@ do
     local sfxStroke = addStroke(sfxBtn, C.SKY, 1, 0.58)
     attachSoftHover(sfxBtn, C.CARD, 0.36, sfxStroke, { hoverScale = 1.04 })
 
-    sfxBtn.MouseButton1Click:Connect(function()
-        State.sfxEnabled = not State.sfxEnabled
+    local function syncSfxBtnVisual()
         if State.sfxEnabled then
             sfxBtn.Text = "SFX"
             sfxBtn.TextColor3 = C.SKY
             sfxStroke.Color = C.SKY
-            playSfx("toggle_on")
         else
             sfxBtn.Text = "MUTE"
             sfxBtn.TextColor3 = C.MUTED
             sfxStroke.Color = C.RIM
         end
+    end
+    UI.syncSfxBtnVisual = syncSfxBtnVisual
+    syncSfxBtnVisual()
+
+    sfxBtn.MouseButton1Click:Connect(function()
+        State.sfxEnabled = not State.sfxEnabled
+        syncSfxBtnVisual()
+        if State.toggleSetters["SfxToggle"] then
+            State.toggleSetters["SfxToggle"](State.sfxEnabled, true)
+        end
+        if State.sfxEnabled then playSfx("toggle_on") end
     end)
 
     local minBtn = Instance.new("TextButton")
@@ -870,11 +946,12 @@ do
     tabBar.Size = UDim2.new(1, -24, 0, 30)
     tabBar.Position = UDim2.new(0, 12, 0, 8)
     tabBar.BackgroundColor3 = C.SURFACE
-    tabBar.BackgroundTransparency = 0.48
+    tabBar.BackgroundTransparency = State.cardTransp
     tabBar.BorderSizePixel = 0
     tabBar.Parent = content
     addCorner(tabBar, 10)
     addStroke(tabBar, C.RIM, 1, 0.80)
+    registerGlassSurface(tabBar, 0)
 
     local tabIndicator = Instance.new("Frame")
     tabIndicator.Name = "TabIndicator"
@@ -967,11 +1044,10 @@ do
 
     local assetId = loadEmbeddedAsset(MINI_ICON_FILE, MINI_ICON_B64)
 
-    local MINI_SIZE = 58
     local miniBox = Instance.new("Frame")
     miniBox.Name = "MiniSquareBox"
-    miniBox.Size = UDim2.fromOffset(MINI_SIZE, MINI_SIZE)
-    miniBox.Position = UDim2.new(0, 96, 0.5, -29)
+    miniBox.Size = UDim2.fromOffset(State.miniSize, State.miniSize)
+    miniBox.Position = UDim2.new(0, 96, 0.5, -math.floor(State.miniSize / 2))
     miniBox.BackgroundTransparency = 1
     miniBox.BorderSizePixel = 0
     miniBox.Visible = false
@@ -1061,12 +1137,15 @@ do
         if State.isMinimized == wantMini then return end
         State.isMinimized = wantMini
         local vp = getViewport()
+        local ms = State.miniSize
+        local sc = State.uiScaleVal
 
         if wantMini then
             playSfx("click")
             local ap = UI.frame.AbsolutePosition
-            local mx = math.clamp(math.floor(ap.X + 0.5), 6, math.max(6, vp.X - MINI_SIZE - 6))
-            local my = math.clamp(math.floor(ap.Y + 0.5), 6, math.max(6, vp.Y - MINI_SIZE - 6))
+            local mx = math.clamp(math.floor(ap.X + 0.5), 6, math.max(6, vp.X - ms - 6))
+            local my = math.clamp(math.floor(ap.Y + 0.5), 6, math.max(6, vp.Y - ms - 6))
+            miniBox.Size = UDim2.fromOffset(ms, ms)
             miniBox.Position = UDim2.fromOffset(mx, my)
             UI.frame.Visible = false
             miniBox.Visible = true
@@ -1075,14 +1154,16 @@ do
         else
             playSfx("open")
             local ap = miniBox.AbsolutePosition
-            local fx = math.clamp(math.floor(ap.X + 0.5), 8, math.max(8, vp.X - TW.FRAME_W - 8))
-            local fy = math.clamp(math.floor(ap.Y + 0.5), 8, math.max(8, vp.Y - TW.FRAME_H - 8))
+            local effW = math.floor(TW.FRAME_W * sc + 0.5)
+            local effH = math.floor(TW.FRAME_H * sc + 0.5)
+            local fx = math.clamp(math.floor(ap.X + 0.5), 8, math.max(8, vp.X - effW - 8))
+            local fy = math.clamp(math.floor(ap.Y + 0.5), 8, math.max(8, vp.Y - effH - 8))
             miniBox.Visible = false
             UI.frame.Position = UDim2.fromOffset(fx, fy)
             UI.frame.Size = UDim2.fromOffset(TW.FRAME_W, TW.FRAME_H)
             UI.frame.Visible = true
-            UI.uiScale.Scale = 0.88
-            TweenService:Create(UI.uiScale, TW.SPRING, { Scale = 1 }):Play()
+            UI.uiScale.Scale = sc * 0.88
+            TweenService:Create(UI.uiScale, TW.SPRING, { Scale = sc }):Play()
         end
     end
     UI.setMinimized = setMinimized
@@ -1123,8 +1204,9 @@ do
             end
             if moved then
                 local vp = getViewport()
-                local nx = math.clamp(math.floor(startPos.X + delta.X + 0.5), 6, math.max(6, vp.X - MINI_SIZE - 6))
-                local ny = math.clamp(math.floor(startPos.Y + delta.Y + 0.5), 6, math.max(6, vp.Y - MINI_SIZE - 6))
+                local ms = State.miniSize
+                local nx = math.clamp(math.floor(startPos.X + delta.X + 0.5), 6, math.max(6, vp.X - ms - 6))
+                local ny = math.clamp(math.floor(startPos.Y + delta.Y + 0.5), 6, math.max(6, vp.Y - ms - 6))
                 miniBox.Position = UDim2.fromOffset(nx, ny)
             end
         end
@@ -1185,7 +1267,8 @@ local function createSelectorBtn(parent, yPos, text, textColor, accentColor)
     chevron.Parent = btn
 
     local stroke = addStroke(btn, C.RIM, 1, 0.78)
-    attachSoftHover(btn, C.CARD, 0.48, stroke, { hoverScale = 1.012 })
+    attachSoftHover(btn, C.CARD, State.cardTransp, stroke, { hoverScale = 1.012 })
+    registerGlassSurface(btn, 0)
     return btn, stroke, accent
 end
 
@@ -1205,32 +1288,35 @@ local function createUtilBtn(parent, xScale, xOff, text, textSize, textColor, bg
     return btn
 end
 
-local function createToggleRow(parent, yPos, title, subtitle, key, onChange)
+local function createToggleRow(parent, yPos, title, subtitle, key, onChange, rowH)
+    local h = rowH or 42
     local row = Instance.new("Frame")
     row.Name = "ToggleRow_" .. key
-    row.Size = UDim2.new(1, -24, 0, 42)
+    row.Size = UDim2.new(1, -24, 0, h)
     row.Position = UDim2.new(0, 12, 0, yPos)
     row.BackgroundColor3 = C.CARD
-    row.BackgroundTransparency = 0.48
+    row.BackgroundTransparency = State.cardTransp
     row.BorderSizePixel = 0
     row.Parent = parent
     addCorner(row, 12)
     local rowStroke = addStroke(row, C.RIM, 1, 0.80)
+    registerGlassSurface(row, 0)
 
     local tLbl = Instance.new("TextLabel")
-    tLbl.Size = UDim2.new(1, -68, 0, 15)
-    tLbl.Position = UDim2.new(0, 13, 0, 7)
+    tLbl.Size = UDim2.new(1, -68, 0, 14)
+    tLbl.Position = UDim2.new(0, 13, 0, h <= 38 and 5 or 7)
     tLbl.BackgroundTransparency = 1
     tLbl.Text = title
     tLbl.TextColor3 = C.TEXT
     tLbl.Font = Enum.Font.GothamBold
     tLbl.TextSize = 10
     tLbl.TextXAlignment = Enum.TextXAlignment.Left
+    tLbl.TextTruncate = Enum.TextTruncate.AtEnd
     tLbl.Parent = row
 
     local sLbl = Instance.new("TextLabel")
     sLbl.Size = UDim2.new(1, -68, 0, 13)
-    sLbl.Position = UDim2.new(0, 13, 0, 23)
+    sLbl.Position = UDim2.new(0, 13, 0, h <= 38 and 20 or 23)
     sLbl.BackgroundTransparency = 1
     sLbl.Text = subtitle
     sLbl.TextColor3 = C.MUTED
@@ -1238,6 +1324,7 @@ local function createToggleRow(parent, yPos, title, subtitle, key, onChange)
     sLbl.Font = Enum.Font.GothamMedium
     sLbl.TextSize = 8
     sLbl.TextXAlignment = Enum.TextXAlignment.Left
+    sLbl.TextTruncate = Enum.TextTruncate.AtEnd
     sLbl.Parent = row
 
     local pill = Instance.new("TextButton")
@@ -1298,16 +1385,18 @@ local function createToggleRow(parent, yPos, title, subtitle, key, onChange)
     return setState
 end
 
-local function createSliderCard(parent, yPos, title, minVal, maxVal, initVal, formatFn, onChange)
+local function createSliderCard(parent, yPos, title, minVal, maxVal, initVal, formatFn, onChange, cardH)
+    local h = cardH or 52
     local card = Instance.new("Frame")
-    card.Size = UDim2.new(1, -24, 0, 52)
+    card.Size = UDim2.new(1, -24, 0, h)
     card.Position = UDim2.new(0, 12, 0, yPos)
     card.BackgroundColor3 = C.CARD
-    card.BackgroundTransparency = 0.48
+    card.BackgroundTransparency = State.cardTransp
     card.BorderSizePixel = 0
     card.Parent = parent
     addCorner(card, 12)
     addStroke(card, C.RIM, 1, 0.80)
+    registerGlassSurface(card, 0)
 
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(0.65, 0, 0, 16)
@@ -1408,6 +1497,13 @@ local function createSliderCard(parent, yPos, title, minVal, maxVal, initVal, fo
             end
         end
     end))
+
+    return function(newVal)
+        local perc = math.clamp((newVal - minVal) / math.max(maxVal - minVal, 0.0001), 0, 1)
+        TweenService:Create(fill, TW.FAST, { Size = UDim2.new(perc, 0, 1, 0) }):Play()
+        TweenService:Create(knob, TW.FAST, { Position = UDim2.new(perc, 0, 0.5, 0) }):Play()
+        valLbl.Text = formatFn(newVal)
+    end
 end
 
 -- =====================================================
@@ -1425,6 +1521,7 @@ do
     statusBar.Parent = miningPage
     addCorner(statusBar, 10)
     UI.statusStroke = addStroke(statusBar, C.RIM, 1, 0.78)
+    registerGlassSurface(statusBar, 0)
 
     local statusPulse = Instance.new("Frame")
     statusPulse.Size = UDim2.fromOffset(7, 7)
@@ -1499,6 +1596,7 @@ do
         card.Parent = kpiRow
         addCorner(card, 12)
         addStroke(card, C.RIM, 1, 0.78)
+        registerGlassSurface(card, 0)
 
         local dot = Instance.new("Frame")
         dot.Size = UDim2.fromOffset(5, 5)
@@ -1547,6 +1645,7 @@ do
     targetCard.Parent = miningPage
     addCorner(targetCard, 12)
     addStroke(targetCard, C.RIM, 1, 0.78)
+    registerGlassSurface(targetCard, 0)
 
     local targetAccent = Instance.new("Frame")
     targetAccent.Size = UDim2.new(0, 3, 1, -14)
@@ -2029,6 +2128,7 @@ do
     fishStatusBar.Parent = fishPage
     addCorner(fishStatusBar, 10)
     UI.fishStatusStroke = addStroke(fishStatusBar, C.RIM, 1, 0.78)
+    registerGlassSurface(fishStatusBar, 0)
 
     local fishStatusDot = Instance.new("Frame")
     fishStatusDot.Size = UDim2.fromOffset(7, 7)
@@ -2081,6 +2181,7 @@ do
     fishNote.Parent = fishPage
     addCorner(fishNote, 11)
     addStroke(fishNote, C.RIM, 1, 0.84)
+    registerGlassSurface(fishNote, 0)
 
     local fishNoteLbl = Instance.new("TextLabel")
     fishNoteLbl.Size = UDim2.new(1, -22, 1, -10)
@@ -2156,6 +2257,329 @@ local function startGP()
     end))
 end
 
+-- =====================================================
+-- LIVE GROUP ADMIN ESP & AUTO-KICK (INDO HANGOUT 13301770)
+-- Auto-sync langsung dengan Web Roblox Group Roles & GetRankInGroup!
+-- =====================================================
+local function notifyCore(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = title,
+            Text = text,
+            Duration = 5,
+        })
+    end)
+end
+
+local function getRoleColor(roleName, rank)
+    local n = (roleName or ""):lower()
+    if n:find("holder") or n:find("owner") or (rank and rank >= 255) then
+        return Color3.fromRGB(0, 255, 120)   -- Hijau (Holder / Owner)
+    elseif n == "co" or n:find("head") or (rank and rank >= 254) then
+        return Color3.fromRGB(255, 215, 0)   -- Kuning Emas (Co)
+    elseif n:find("dev") or (rank and rank >= 253) then
+        return Color3.fromRGB(255, 140, 0)   -- Oren (Developer)
+    elseif n:find("staff") or n:find("admin") or (rank and rank >= 250) then
+        return Color3.fromRGB(80, 160, 255)  -- Biru (Staff)
+    elseif n:find("helper") or n:find("mod") or (rank and rank >= 249) then
+        return Color3.fromRGB(200, 100, 255) -- Ungu (Helper)
+    elseif n:find("creative") or n:find("creator") or (rank and rank >= 200) then
+        return Color3.fromRGB(255, 70, 70)   -- Merah (Creative)
+    elseif n:find("sponsor") or n:find("donat") or (rank and rank >= 100) then
+        return Color3.fromRGB(255, 100, 150) -- Pink (Sponsored)
+    end
+    return Color3.fromRGB(150, 212, 255)
+end
+
+local function resolveStaffRole(player)
+    if not player or player == LocalPlayer then return nil end
+
+    -- 1. Cek cache web-synced terlebih dahulu (instan 0ms)
+    local cached = State.espRoleCache[player.UserId]
+    if cached then
+        return cached
+    end
+
+    -- 2. Live check langsung ke server Roblox (selalu up-to-date dengan web!)
+    local okRank, rank = pcall(function()
+        return player:GetRankInGroup(Config.AdminGroupId)
+    end)
+    if okRank and type(rank) == "number" and rank >= Config.AdminMinRank then
+        local okRole, roleName = pcall(function()
+            return player:GetRoleInGroup(Config.AdminGroupId)
+        end)
+        local rName = (okRole and type(roleName) == "string" and roleName ~= "") and roleName or ("Rank " .. tostring(rank))
+        local entry = { Role = rName, Rank = rank, Color = getRoleColor(rName, rank) }
+        State.espRoleCache[player.UserId] = entry
+        return entry
+    end
+    return nil
+end
+
+local function updateSafetyEspHeader()
+    local cnt = 0
+    for _ in pairs(State.espObjects) do cnt += 1 end
+    State.espDetectedCount = cnt
+    if UI.safetyVal then
+        if cnt > 0 then
+            UI.safetyVal.Text = string.format("ESP: %d STAFF TERDETEKSI!", cnt)
+            UI.safetyVal.TextColor3 = C.ROSE
+            if UI.safetyDot then UI.safetyDot.BackgroundColor3 = C.ROSE end
+        elseif State.espEnabled then
+            local webTag = State.espWebSyncedCount > 0 and (" · " .. State.espWebSyncedCount .. " WEB") or ""
+            UI.safetyVal.Text = "ADMIN ESP AKTIF" .. webTag
+            UI.safetyVal.TextColor3 = C.MINT
+            if UI.safetyDot then UI.safetyDot.BackgroundColor3 = C.MINT end
+        else
+            UI.safetyVal.Text = "ANTI-AFK AKTIF"
+            UI.safetyVal.TextColor3 = C.MINT
+            if UI.safetyDot then UI.safetyDot.BackgroundColor3 = C.MINT end
+        end
+    end
+end
+
+local function checkAndKickAdmin(player, roleData)
+    if not State.autoKickAdmin or not player or player == LocalPlayer then return end
+    local rd = roleData or resolveStaffRole(player)
+    if rd then
+        LocalPlayer:Kick(string.format(
+            "\n[XILL HUB · AUTO-KICK ADMIN]\nKamu keluar karena %s (%s) dari Indo Hangout terdeteksi di server ini.",
+            string.upper(rd.Role),
+            player.Name
+        ))
+    end
+end
+
+local function clearPlayerESP(player)
+    local objs = State.espObjects[player]
+    if objs then
+        if objs.Box then pcall(function() objs.Box:Destroy() end) end
+        if objs.Bill then pcall(function() objs.Bill:Destroy() end) end
+        State.espObjects[player] = nil
+        updateSafetyEspHeader()
+    end
+end
+
+local function applyPlayerESP(player)
+    if not State.espEnabled or not player or player == LocalPlayer then return end
+    local roleData = resolveStaffRole(player)
+    if not roleData then
+        clearPlayerESP(player)
+        return
+    end
+
+    checkAndKickAdmin(player, roleData)
+
+    local char = player.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    clearPlayerESP(player)
+
+    local box = Instance.new("BoxHandleAdornment")
+    box.Name = "XillAdminBox"
+    box.Adornee = hrp
+    box.Size = Vector3.new(4, 6, 4)
+    box.AlwaysOnTop = true
+    box.ZIndex = 10
+    box.Color3 = roleData.Color
+    box.Transparency = Config.EspMaxTransp
+    box.Parent = hrp
+
+    local bill = Instance.new("BillboardGui")
+    bill.Name = "XillAdminTag_" .. tostring(player.UserId)
+    bill.Adornee = hrp
+    bill.Size = UDim2.new(0, 220, 0, 74)
+    bill.StudsOffset = Vector3.new(0, 4.5, 0)
+    bill.AlwaysOnTop = true
+    bill.MaxDistance = 5000
+    bill.Parent = getGuiParent()
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.fromScale(1, 1)
+    lbl.BackgroundTransparency = 1
+    lbl.RichText = true
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 14
+    lbl.TextWrapped = true
+    lbl.TextStrokeTransparency = 0.25
+    lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+    lbl.TextYAlignment = Enum.TextYAlignment.Center
+    lbl.Parent = bill
+
+    local hexColor = string.format("#%02x%02x%02x",
+        math.floor(roleData.Color.R * 255 + 0.5),
+        math.floor(roleData.Color.G * 255 + 0.5),
+        math.floor(roleData.Color.B * 255 + 0.5)
+    )
+    local baseFmt = string.format(
+        "<b><font color='%s'>[%s]</font></b>\n- %s -\n<font color='#cfcfcf'>@%s</font>",
+        hexColor, roleData.Role, player.DisplayName, player.Name
+    )
+    lbl.Text = baseFmt
+
+    State.espObjects[player] = { Box = box, Bill = bill, Label = lbl, BaseText = baseFmt, Role = roleData }
+    updateSafetyEspHeader()
+
+    if not State.espNotified[player.UserId] then
+        State.espNotified[player.UserId] = true
+        playSfx("notify")
+        notifyCore("⚠ " .. string.upper(roleData.Role) .. " TERDETEKSI", player.DisplayName .. " (@" .. player.Name .. ")")
+    end
+end
+
+local function unhookEspPlayer(player)
+    clearPlayerESP(player)
+    local c = State.espPlayerConns[player]
+    if c then
+        pcall(function() c:Disconnect() end)
+        State.espPlayerConns[player] = nil
+    end
+end
+
+local function hookEspPlayer(player)
+    if not player or player == LocalPlayer then return end
+    if State.espPlayerConns[player] then
+        pcall(function() State.espPlayerConns[player]:Disconnect() end)
+        State.espPlayerConns[player] = nil
+    end
+    State.espPlayerConns[player] = player.CharacterAdded:Connect(function()
+        task.wait(0.8)
+        if State.espEnabled and not State.unloading then
+            applyPlayerESP(player)
+        end
+    end)
+    task.spawn(function()
+        if not State.unloading then
+            if State.autoKickAdmin then checkAndKickAdmin(player) end
+            if State.espEnabled and player.Character then
+                applyPlayerESP(player)
+            end
+        end
+    end)
+end
+
+local function stopAllESP()
+    for plr in pairs(State.espObjects) do
+        clearPlayerESP(plr)
+    end
+    for plr in pairs(State.espPlayerConns) do
+        unhookEspPlayer(plr)
+    end
+    updateSafetyEspHeader()
+end
+
+local function setAdminEspEnabled(on)
+    State.espEnabled = on and true or false
+    if not State.espEnabled then
+        stopAllESP()
+        return
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        hookEspPlayer(plr)
+    end
+    updateSafetyEspHeader()
+end
+
+-- Sync live daftar role & member langsung dari Roblox Web Groups API (auto-update)
+local function syncGroupRolesFromWeb()
+    local reqFn = (type(request) == "function" and request)
+        or (type(http_request) == "function" and http_request)
+        or (type(syn) == "table" and type(syn.request) == "function" and syn.request)
+        or nil
+
+    local freshMap = {}
+    local totalSynced = 0
+
+    if reqFn then
+        local okR, resR = pcall(reqFn, {
+            Url = string.format("https://groups.roblox.com/v1/groups/%d/roles", Config.AdminGroupId),
+            Method = "GET",
+        })
+        if okR and resR and resR.StatusCode == 200 and type(resR.Body) == "string" then
+            local okDec, data = pcall(function() return HttpService:JSONDecode(resR.Body) end)
+            if okDec and type(data) == "table" and type(data.roles) == "table" then
+                for _, role in ipairs(data.roles) do
+                    if type(role.rank) == "number" and role.rank >= Config.AdminMinRank and role.id then
+                        local rCol = getRoleColor(role.name, role.rank)
+                        local okU, resU = pcall(reqFn, {
+                            Url = string.format("https://groups.roblox.com/v1/groups/%d/roles/%d/users?limit=100", Config.AdminGroupId, role.id),
+                            Method = "GET",
+                        })
+                        if okU and resU and resU.StatusCode == 200 and type(resU.Body) == "string" then
+                            local okDU, uData = pcall(function() return HttpService:JSONDecode(resU.Body) end)
+                            if okDU and type(uData) == "table" and type(uData.data) == "table" then
+                                for _, u in ipairs(uData.data) do
+                                    if type(u.userId) == "number" then
+                                        freshMap[u.userId] = { Role = role.name, Rank = role.rank, Color = rCol }
+                                        totalSynced += 1
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if totalSynced > 0 then
+        State.espRoleCache = freshMap
+        State.espWebSyncedCount = totalSynced
+    else
+        -- Fallback pastikan minimal Owner dari GroupService tetap tercache
+        pcall(function()
+            local info = GroupService:GetGroupInfoAsync(Config.AdminGroupId)
+            if info and info.Owner and info.Owner.Id then
+                State.espRoleCache[info.Owner.Id] = { Role = "Holder", Rank = 255, Color = getRoleColor("Holder", 255) }
+            end
+        end)
+    end
+
+    if not State.unloading then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if State.autoKickAdmin then checkAndKickAdmin(plr) end
+            if State.espEnabled then applyPlayerESP(plr) end
+        end
+        updateSafetyEspHeader()
+    end
+end
+
+-- Dynamic Transparency & Distance Update Loop (hanya jalan jika ada ESP aktif)
+do
+    local espAccum = 0
+    trackConn(RunService.Heartbeat:Connect(function(dt)
+        if not State.espEnabled then return end
+        espAccum += dt
+        if espAccum < 0.06 then return end
+        espAccum = 0
+
+        local localHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not localHrp then return end
+
+        for plr, objs in pairs(State.espObjects) do
+            local targetHrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+            if targetHrp and objs.Box and objs.Box.Parent then
+                local dist = (localHrp.Position - targetHrp.Position).Magnitude
+                local calcTrans = 1 - (dist / Config.EspMaxDistRef)
+                objs.Box.Transparency = math.clamp(calcTrans, Config.EspMinTransp, Config.EspMaxTransp)
+                if objs.Label and objs.BaseText then
+                    objs.Label.Text = objs.BaseText .. string.format(" <font color='#96d4ff'>· %dm</font>", math.floor(dist + 0.5))
+                end
+            end
+        end
+    end))
+end
+
+trackConn(Players.PlayerAdded:Connect(function(plr)
+    if State.espEnabled or State.autoKickAdmin then
+        hookEspPlayer(plr)
+    end
+end))
+trackConn(Players.PlayerRemoving:Connect(function(plr)
+    unhookEspPlayer(plr)
+end))
+
 do
     local safetyPage = tabPages["SAFETY"]
 
@@ -2163,11 +2587,12 @@ do
     safetyStatusBar.Size = UDim2.new(1, -24, 0, 28)
     safetyStatusBar.Position = UDim2.new(0, 12, 0, 0)
     safetyStatusBar.BackgroundColor3 = C.SURFACE
-    safetyStatusBar.BackgroundTransparency = 0.48
+    safetyStatusBar.BackgroundTransparency = State.cardTransp
     safetyStatusBar.BorderSizePixel = 0
     safetyStatusBar.Parent = safetyPage
     addCorner(safetyStatusBar, 10)
     UI.safetyStatusStroke = addStroke(safetyStatusBar, C.RIM, 1, 0.78)
+    registerGlassSurface(safetyStatusBar, 0)
 
     local safetyDot = Instance.new("Frame")
     safetyDot.Size = UDim2.fromOffset(7, 7)
@@ -2177,17 +2602,20 @@ do
     safetyDot.BorderSizePixel = 0
     safetyDot.Parent = safetyStatusBar
     addCorner(safetyDot, 99)
+    UI.safetyDot = safetyDot
 
     local safetyVal = Instance.new("TextLabel")
     safetyVal.Size = UDim2.new(1, -98, 1, 0)
     safetyVal.Position = UDim2.new(0, 28, 0, 0)
     safetyVal.BackgroundTransparency = 1
-    safetyVal.Text = "ANTI-AFK AKTIF"
+    safetyVal.Text = "ADMIN ESP AKTIF"
     safetyVal.TextColor3 = C.MINT
     safetyVal.Font = Enum.Font.GothamBold
-    safetyVal.TextSize = 10
+    safetyVal.TextSize = 9
     safetyVal.TextXAlignment = Enum.TextXAlignment.Left
+    safetyVal.TextTruncate = Enum.TextTruncate.AtEnd
     safetyVal.Parent = safetyStatusBar
+    UI.safetyVal = safetyVal
 
     local radarBadge = Instance.new("TextLabel")
     radarBadge.Size = UDim2.fromOffset(66, 18)
@@ -2204,11 +2632,24 @@ do
     UI.radarBadge = radarBadge
     UI.radarBadgeStroke = addStroke(radarBadge, C.RIM, 1, 0.75)
 
-    createToggleRow(safetyPage, 36, "ANTI-GAMEPASS (TROLL)", "Hapus tali, bom, stun & body mover", "AntiGP", function(on)
-        if on then startGP() else stopGP() end
-    end)
+    createToggleRow(safetyPage, 34, "ADMIN ESP (LIVE WEB)", "Box ESP Group Indo Hangout [=]", "AdminEsp", function(on)
+        setAdminEspEnabled(on)
+    end, 38)
 
-    createToggleRow(safetyPage, 84, "ANTI-PLAYER + 3D RING", "Deteksi player sekitar (ring 3D soft)", "AntiPlayer", function(on)
+    createToggleRow(safetyPage, 77, "AUTO-KICK ADMIN", "Auto keluar jika staff/admin masuk", "AutoKickAdmin", function(on)
+        State.autoKickAdmin = on
+        if on then
+            for _, plr in ipairs(Players:GetPlayers()) do
+                task.spawn(checkAndKickAdmin, plr)
+            end
+        end
+    end, 38)
+
+    createToggleRow(safetyPage, 120, "ANTI-GAMEPASS (TROLL)", "Hapus tali, bom, stun & body mover", "AntiGP", function(on)
+        if on then startGP() else stopGP() end
+    end, 38)
+
+    createToggleRow(safetyPage, 163, "ANTI-PLAYER + 3D RING", "Deteksi player sekitar (ring 3D soft)", "AntiPlayer", function(on)
         State.autoRejoinEnabled = on
         if not on then
             State.tempPauseFish = false
@@ -2219,10 +2660,10 @@ do
             updateGUI()
         end
         updateRadarBadge()
-    end)
+    end, 38)
 
     local antiModeBtn, _, antiModeAccent = createSelectorBtn(
-        safetyPage, 134, "MODE  ·  REJOIN SERVER", C.CREAM_GOLD, C.CREAM_GOLD
+        safetyPage, 207, "MODE  ·  REJOIN SERVER", C.CREAM_GOLD, C.CREAM_GOLD
     )
     antiModeBtn.MouseButton1Click:Connect(function()
         playSfx("click")
@@ -2244,17 +2685,17 @@ do
         end
     end)
 
-    createSliderCard(safetyPage, 170, "DETEKSI RADIUS", 1, 150, State.detectRadius, function(v)
+    createSliderCard(safetyPage, 241, "DETEKSI RADIUS", 1, 150, State.detectRadius, function(v)
         return tostring(v) .. " studs"
     end, function(raw)
         State.detectRadius = math.floor(raw + 0.5)
         updateRadarBadge()
         return State.detectRadius
-    end)
+    end, 50)
 
     local forceRejoinBtn = Instance.new("TextButton")
     forceRejoinBtn.Size = UDim2.new(1, -24, 0, 36)
-    forceRejoinBtn.Position = UDim2.new(0, 12, 0, 232)
+    forceRejoinBtn.Position = UDim2.new(0, 12, 0, 297)
     forceRejoinBtn.Text = "FORCE REJOIN SERVER"
     forceRejoinBtn.TextColor3 = C.DARK_INK
     forceRejoinBtn.Font = Enum.Font.GothamBold
@@ -2278,6 +2719,229 @@ do
         playSfx("notify")
         rejoinServer()
     end)
+end
+
+-- =====================================================
+-- TAB 4: SETTINGS (UKURAN GUI, MINI BOX, TRANSPARANSI & BG)
+-- =====================================================
+do
+    local settingsPage = tabPages["SETTINGS"]
+
+    local setStatusBar = Instance.new("Frame")
+    setStatusBar.Size = UDim2.new(1, -24, 0, 28)
+    setStatusBar.Position = UDim2.new(0, 12, 0, 0)
+    setStatusBar.BackgroundColor3 = C.SURFACE
+    setStatusBar.BackgroundTransparency = State.cardTransp
+    setStatusBar.BorderSizePixel = 0
+    setStatusBar.Parent = settingsPage
+    addCorner(setStatusBar, 10)
+    addStroke(setStatusBar, C.RIM, 1, 0.78)
+    registerGlassSurface(setStatusBar, 0)
+
+    local setDot = Instance.new("Frame")
+    setDot.Size = UDim2.fromOffset(7, 7)
+    setDot.AnchorPoint = Vector2.new(0.5, 0.5)
+    setDot.Position = UDim2.new(0, 15, 0.5, 0)
+    setDot.BackgroundColor3 = C.SKY
+    setDot.BorderSizePixel = 0
+    setDot.Parent = setStatusBar
+    addCorner(setDot, 99)
+
+    local setStatusVal = Instance.new("TextLabel")
+    setStatusVal.Size = UDim2.new(1, -100, 1, 0)
+    setStatusVal.Position = UDim2.new(0, 28, 0, 0)
+    setStatusVal.BackgroundTransparency = 1
+    setStatusVal.Text = string.format("GUI SCALE · %.2fx", State.uiScaleVal)
+    setStatusVal.TextColor3 = C.TEXT
+    setStatusVal.Font = Enum.Font.GothamBold
+    setStatusVal.TextSize = 9
+    setStatusVal.TextXAlignment = Enum.TextXAlignment.Left
+    setStatusVal.Parent = setStatusBar
+
+    local miniBadge = Instance.new("TextLabel")
+    miniBadge.Size = UDim2.fromOffset(66, 18)
+    miniBadge.Position = UDim2.new(1, -72, 0.5, -9)
+    miniBadge.BackgroundColor3 = C.CARD
+    miniBadge.BackgroundTransparency = 0.30
+    miniBadge.Text = State.miniSize .. "px MINI"
+    miniBadge.TextColor3 = C.SKY
+    miniBadge.Font = Enum.Font.GothamBold
+    miniBadge.TextSize = 8
+    miniBadge.BorderSizePixel = 0
+    miniBadge.Parent = setStatusBar
+    addCorner(miniBadge, 6)
+    addStroke(miniBadge, C.SKY, 1, 0.60)
+
+    local function applyUiScale(sc)
+        sc = math.clamp(math.floor(sc * 20 + 0.5) / 20, 0.70, 1.35)
+        State.uiScaleVal = sc
+        if UI.uiScale then
+            TweenService:Create(UI.uiScale, TW.FAST, { Scale = sc }):Play()
+        end
+        setStatusVal.Text = string.format("GUI SCALE · %.2fx", sc)
+        -- Jaga panel tetap di dalam layar saat di-scale
+        local cam = workspace.CurrentCamera
+        if cam and UI.frame and UI.frame.Visible then
+            local vp = cam.ViewportSize
+            local effW = math.floor(TW.FRAME_W * sc + 0.5)
+            local effH = math.floor(TW.FRAME_H * sc + 0.5)
+            local ap = UI.frame.AbsolutePosition
+            local nx = math.clamp(ap.X, 6, math.max(6, vp.X - effW - 6))
+            local ny = math.clamp(ap.Y, 6, math.max(6, vp.Y - effH - 6))
+            UI.frame.Position = UDim2.fromOffset(math.floor(nx + 0.5), math.floor(ny + 0.5))
+        end
+        return sc
+    end
+
+    local function applyMiniSize(px)
+        px = math.clamp(math.floor(px + 0.5), 44, 84)
+        State.miniSize = px
+        if UI.miniBox then
+            UI.miniBox.Size = UDim2.fromOffset(px, px)
+        end
+        miniBadge.Text = px .. "px MINI"
+        return px
+    end
+
+    local function applyCardTransp(tr)
+        tr = math.clamp(math.floor(tr * 100 + 0.5) / 100, 0.15, 0.85)
+        State.cardTransp = tr
+        for _, item in ipairs(UI.glassSurfaces) do
+            if item.obj and item.obj.Parent then
+                local v = math.clamp(tr + item.offset, 0.10, 0.90)
+                item.obj.BackgroundTransparency = v
+                if item.obj:GetAttribute("BaseTransp") ~= nil then
+                    item.obj:SetAttribute("BaseTransp", v)
+                end
+            end
+        end
+        return tr
+    end
+
+    local function applyBgPhoto(on)
+        State.bgPhotoEnabled = on and true or false
+        if UI.panelBg then UI.panelBg.Visible = State.bgPhotoEnabled end
+        if UI.bgScrim then UI.bgScrim.Visible = State.bgPhotoEnabled end
+        if UI.panel then
+            UI.panel.BackgroundTransparency = (State.bgPhotoEnabled and UI.panelBg) and 0 or 0.14
+        end
+    end
+
+    -- Baris 3 Preset Ukuran GUI
+    local presetRow = Instance.new("Frame")
+    presetRow.Size = UDim2.new(1, -24, 0, 26)
+    presetRow.Position = UDim2.new(0, 12, 0, 34)
+    presetRow.BackgroundTransparency = 1
+    presetRow.Parent = settingsPage
+
+    local setScaleSlider, setMiniSlider, setTranspSlider
+
+    local presets = {
+        { label = "COMPACT", val = 0.85, col = C.SKY },
+        { label = "NORMAL",  val = 1.00, col = C.MINT },
+        { label = "LARGE",   val = 1.15, col = C.CREAM_GOLD },
+    }
+    for i, pr in ipairs(presets) do
+        local pb = Instance.new("TextButton")
+        pb.Name = "Preset_" .. pr.label
+        pb.Size = UDim2.new(1 / 3, -4, 1, 0)
+        pb.Position = UDim2.new((i - 1) / 3, (i - 1) * 2, 0, 0)
+        pb.Text = pr.label
+        pb.TextColor3 = pr.col
+        pb.Font = Enum.Font.GothamBold
+        pb.TextSize = 9
+        pb.BorderSizePixel = 0
+        pb.Parent = presetRow
+        addCorner(pb, 8)
+        local pst = addStroke(pb, pr.col, 1, 0.65)
+        attachSoftHover(pb, C.CARD, 0.44, pst, { hoverScale = 1.03 })
+        pb.MouseButton1Click:Connect(function()
+            playSfx("click")
+            local applied = applyUiScale(pr.val)
+            if setScaleSlider then setScaleSlider(applied) end
+        end)
+    end
+
+    setScaleSlider = createSliderCard(settingsPage, 66, "UKURAN GUI (SCALE)", 0.70, 1.35, State.uiScaleVal, function(v)
+        return string.format("%.2fx", v)
+    end, function(raw)
+        return applyUiScale(raw)
+    end, 48)
+
+    setMiniSlider = createSliderCard(settingsPage, 120, "UKURAN KOTAK MINI", 44, 84, State.miniSize, function(v)
+        return tostring(math.floor(v + 0.5)) .. " px"
+    end, function(raw)
+        return applyMiniSize(raw)
+    end, 48)
+
+    setTranspSlider = createSliderCard(settingsPage, 174, "TRANSPARANSI KARTU", 0.15, 0.85, State.cardTransp, function(v)
+        return string.format("%d%%", math.floor(v * 100 + 0.5))
+    end, function(raw)
+        return applyCardTransp(raw)
+    end, 48)
+
+    createToggleRow(settingsPage, 228, "BACKGROUND FOTO", "Tampilkan foto pada latar belakang panel", "BgPhotoToggle", function(on)
+        applyBgPhoto(on)
+    end, 38)
+
+    createToggleRow(settingsPage, 271, "SOUND EFFECTS (SFX)", "Efek suara tombol & notifikasi in-game", "SfxToggle", function(on)
+        State.sfxEnabled = on
+        if UI.syncSfxBtnVisual then UI.syncSfxBtnVisual() end
+    end, 38)
+
+    local setBtnRow = Instance.new("Frame")
+    setBtnRow.Size = UDim2.new(1, -24, 0, 26)
+    setBtnRow.Position = UDim2.new(0, 12, 0, 316)
+    setBtnRow.BackgroundTransparency = 1
+    setBtnRow.Parent = settingsPage
+
+    local saveSetBtn = createUtilBtn(setBtnRow, 0, 0, "SIMPAN SETTING", 9, C.MINT, Color3.fromRGB(34, 54, 48), C.MINT)
+    local resetSetBtn = createUtilBtn(setBtnRow, 0.5, 4, "RESET GUI", 9, C.SKY, Color3.fromRGB(34, 46, 62), C.SKY)
+
+    saveSetBtn.MouseButton1Click:Connect(function()
+        saveConfig()
+        playSfx("notify")
+        setStatusVal.Text = "SETTING DISIMPAN!"
+        task.delay(1.8, function()
+            if setStatusVal and setStatusVal.Parent then
+                setStatusVal.Text = string.format("GUI SCALE · %.2fx", State.uiScaleVal)
+            end
+        end)
+    end)
+
+    resetSetBtn.MouseButton1Click:Connect(function()
+        playSfx("toggle_off")
+        applyUiScale(1.0)
+        applyMiniSize(58)
+        applyCardTransp(0.48)
+        applyBgPhoto(true)
+        State.sfxEnabled = true
+        if UI.syncSfxBtnVisual then UI.syncSfxBtnVisual() end
+        if setScaleSlider then setScaleSlider(1.0) end
+        if setMiniSlider then setMiniSlider(58) end
+        if setTranspSlider then setTranspSlider(0.48) end
+        if State.toggleSetters["BgPhotoToggle"] then State.toggleSetters["BgPhotoToggle"](true, true) end
+        if State.toggleSetters["SfxToggle"] then State.toggleSetters["SfxToggle"](true, true) end
+        if UI.frame then
+            UI.frame.Position = UDim2.new(0, 96, 0.5, -math.floor(TW.FRAME_H / 2))
+        end
+        setStatusVal.Text = "GUI DI-RESET!"
+    end)
+
+    UI.syncAllSettings = function()
+        applyUiScale(State.uiScaleVal)
+        applyMiniSize(State.miniSize)
+        applyCardTransp(State.cardTransp)
+        applyBgPhoto(State.bgPhotoEnabled)
+        if UI.syncSfxBtnVisual then UI.syncSfxBtnVisual() end
+        if setScaleSlider then setScaleSlider(State.uiScaleVal) end
+        if setMiniSlider then setMiniSlider(State.miniSize) end
+        if setTranspSlider then setTranspSlider(State.cardTransp) end
+        if State.toggleSetters["BgPhotoToggle"] then State.toggleSetters["BgPhotoToggle"](State.bgPhotoEnabled, true) end
+        if State.toggleSetters["SfxToggle"] then State.toggleSetters["SfxToggle"](State.sfxEnabled, true) end
+        if State.toggleSetters["AdminEsp"] then State.toggleSetters["AdminEsp"](State.espEnabled, true) end
+        if State.toggleSetters["AutoKickAdmin"] then State.toggleSetters["AutoKickAdmin"](State.autoKickAdmin, true) end
+    end
 end
 
 -- Anti-Player Heartbeat Loop
@@ -2524,8 +3188,6 @@ local function startMining(preserveZone)
         State.startCenterPos = HRP.Position
     end
     updateGUI("0%", 0)
-
-    pcall(function() Humanoid:SetStateEnabled(Enum.HumanoidStateType.Swimming, false) end)
 
     State.mineTask = task.spawn(function()
         while State.isMining do
@@ -2812,7 +3474,7 @@ UI.saveBtn.MouseButton1Click:Connect(function()
 end)
 
 UI.loadBtn.MouseButton1Click:Connect(function()
-    local total = loadConfig()
+    local total = loadConfig(true)
     playSfx("notify")
     updateGUI("0%", 0)
     UI.targetVal.Text = "Dimuat (" .. total .. ")"
@@ -2835,6 +3497,8 @@ local function unload(immediate)
     stopProt()
     stopAFK()
     stopGP()
+    stopAllESP()
+    if State.espSyncTask then pcall(task.cancel, State.espSyncTask); State.espSyncTask = nil end
     State.autoRejoinEnabled = false
     destroyVisualRing()
     if UI.pulseTween then pcall(function() UI.pulseTween:Cancel() end) end
@@ -2873,6 +3537,14 @@ trackConn(UserInputService.InputBegan:Connect(function(i, gp)
     if gp or UserInputService:GetFocusedTextBox() then return end
     if i.KeyCode == Enum.KeyCode.F then
         toggleMiningAction()
+    elseif i.KeyCode == Enum.KeyCode.Equals then
+        local nextState = not State.espEnabled
+        if State.toggleSetters["AdminEsp"] then
+            State.toggleSetters["AdminEsp"](nextState)
+        else
+            setAdminEspEnabled(nextState)
+        end
+        notifyCore("Xill HUB · Admin ESP", nextState and "ESP Admin Diaktifkan" or "ESP Admin Dimatikan")
     end
 end))
 
@@ -2880,7 +3552,7 @@ trackConn(LocalPlayer.CharacterAdded:Connect(function(char)
     Character = char
     HRP = char:WaitForChild("HumanoidRootPart")
     Humanoid = char:WaitForChild("Humanoid")
-    pcall(function() Humanoid:SetStateEnabled(Enum.HumanoidStateType.Swimming, false) end)
+    pcall(function() Humanoid:SetStateEnabled(Enum.HumanoidStateType.Swimming, true) end)
     if State.afkModeActive and HRP then
         State.afkOrigin = HRP.Position
     end
@@ -2898,7 +3570,17 @@ trackConn(LocalPlayer.CharacterAdded:Connect(function(char)
     end
 end))
 
+-- Sinkronkan kontrol UI & mulai auto-sync role Admin Indo Hangout dari web
+if UI.syncAllSettings then UI.syncAllSettings() end
+if State.espEnabled then setAdminEspEnabled(true) end
+State.espSyncTask = task.spawn(function()
+    while not State.unloading do
+        syncGroupRolesFromWeb()
+        task.wait(300) -- Refresh otomatis dari web setiap 5 menit
+    end
+end)
+
 updateGUI("0%", 0)
 updateFishStatus()
 updateRadarBadge()
-print("[Xill HUB] Soft Frosted Glass + SFX siap!")
+print("[Xill HUB]")
