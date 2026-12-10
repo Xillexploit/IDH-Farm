@@ -21,6 +21,7 @@ local TeleportService   = game:GetService("TeleportService")
 local CoreGui           = game:GetService("CoreGui")
 local StarterGui        = game:GetService("StarterGui")
 local GroupService      = game:GetService("GroupService")
+local PathfindingService = game:GetService("PathfindingService")
 
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then return end
@@ -79,8 +80,9 @@ local CrystalFolder = resolveCrystalFolder()
 local Config = {
     NormalInterval     = 2.10,
     FastInterval       = 1.15,
-    StopDistance       = 8.2,
-    MaxHeightDiff      = 3.2,
+    StopDistance       = 8.4,
+    MaxHeightDiff      = 6.0,
+    MinHeightDiff      = -12.0,
     OtherPlayerDist    = 6.0,
     PlayerDetectRadius = 45.0,
     ZoneRadius         = 52.0,
@@ -97,12 +99,16 @@ local State = {
     isMining             = false,
     speedMode            = "AUTO",
     isZoneLocked         = true,
+    zoneMode             = "LOCKED", -- "LOCKED" | "STAY" | "ALL"
     isMinimized          = false,
     sfxEnabled           = true,
     totalMined           = 0,
     mineTask             = nil,
+    mineDialConn         = nil,
     unhitRocks           = {},
     tempBlocked          = {},
+    rockFailCounts       = {},
+    stayCrystal          = nil,
     baseFloorY           = HRP.Position.Y,
     startCenterPos       = HRP.Position,
     currentTarget        = nil,
@@ -2987,8 +2993,13 @@ do
                 if not State.tempPauseMine then
                     State.tempPauseMine = true
                     changed = true
-                    if isMiningDialActive() and PickaxeRemote then
-                        pcall(function() PickaxeRemote:FireServer("Stop") end)
+                    if isMiningDialActive() then
+                        if PickaxeRemote then
+                            pcall(function() PickaxeRemote:FireServer("Stop") end)
+                        end
+                        if isCharReady() then
+                            pcall(function() Humanoid:UnequipTools() end)
+                        end
                     end
                     if isCharReady() then
                         Humanoid:MoveTo(HRP.Position)
@@ -3022,15 +3033,27 @@ end
 -- =====================================================
 UI.zoneBtn.MouseButton1Click:Connect(function()
     playSfx("click")
-    State.isZoneLocked = not State.isZoneLocked
-    if State.isZoneLocked then
-        UI.zoneBtn.Text = "ZONA  ·  KUNCI AREA (50m)"
-        UI.zoneBtn.TextColor3 = C.TEXT
-        UI.zoneAccent.BackgroundColor3 = C.SKY
-    else
+    if State.zoneMode == "LOCKED" then
+        State.zoneMode = "STAY"
+        State.isZoneLocked = true
+        State.stayCrystal = nil
+        UI.zoneBtn.Text = "ZONA  ·  STAY 1 BATU (Cepat)"
+        UI.zoneBtn.TextColor3 = C.MINT
+        UI.zoneAccent.BackgroundColor3 = C.MINT
+    elseif State.zoneMode == "STAY" then
+        State.zoneMode = "ALL"
+        State.isZoneLocked = false
+        State.stayCrystal = nil
         UI.zoneBtn.Text = "ZONA  ·  SEMUA AREA (Bebas)"
         UI.zoneBtn.TextColor3 = C.MUTED
         UI.zoneAccent.BackgroundColor3 = C.MUTED
+    else
+        State.zoneMode = "LOCKED"
+        State.isZoneLocked = true
+        State.stayCrystal = nil
+        UI.zoneBtn.Text = "ZONA  ·  KUNCI AREA (50m)"
+        UI.zoneBtn.TextColor3 = C.TEXT
+        UI.zoneAccent.BackgroundColor3 = C.SKY
     end
 end)
 
@@ -3063,13 +3086,14 @@ end)
 -- =====================================================
 -- MINING LOGIC (SUPPORT NEW MINEPROMPT DIAL + LEGACY HP)
 -- =====================================================
-local function isCrystalAvailable(c)
+local function isCrystalAvailable(c, allowRegrowing)
     if not c or not c.Parent or not c:IsA("BasePart") then return false end
 
     -- Sistem baru Indo Hangout: pilih crystal solid (LocalTransparencyModifier < 0.5)
-    -- agar karakter bisa langsung jalan duluan menuju batu berikutnya saat WaitRegrow aktif!
+    -- atau izinkan batu yang sedang regrow saat mode STAY / semua batu sedang cooldown global
     local prompt = c:FindFirstChild("MinePrompt")
     if prompt and prompt:IsA("ProximityPrompt") then
+        if allowRegrowing then return true end
         return (c.LocalTransparencyModifier or 0) < 0.5
     end
 
@@ -3114,12 +3138,48 @@ local function ensurePickaxe()
     return nil
 end
 
+local function getCrystalStopDist(c)
+    if not c or not c:IsA("BasePart") then return Config.StopDistance end
+    local halfW = math.max(c.Size.X, c.Size.Z) * 0.5
+    return math.clamp(math.max(Config.StopDistance, halfW + 3.4), 7.5, 9.2)
+end
+
+local function isWithinCrystalReach(c, extraMargin)
+    if not c or not c.Parent or not isCharReady() then return false end
+    local stopDist = getCrystalStopDist(c) + (extraMargin or 0)
+    local delta = c.Position - HRP.Position
+    local dist3D = delta.Magnitude
+    local distXZ = Vector3.new(delta.X, 0, delta.Z).Magnitude
+    -- MinePrompt MaxActivationDistance = 10 stud (RequiresLineOfSight = false)
+    return dist3D <= math.min(stopDist, 9.6) or (distXZ <= (stopDist - 0.6) and dist3D <= 9.6)
+end
+
 local function getNextCrystal()
     CrystalFolder = CrystalFolder or resolveCrystalFolder()
     if not CrystalFolder or not isCharReady() then return nil, math.huge end
 
-    local best, bestDist = nil, math.huge
     local now = tick()
+    local isStay = (State.zoneMode == "STAY")
+    local isAll  = (State.zoneMode == "ALL")
+
+    -- Mode STAY 1 BATU: pertahankan crystal yang sama (selama tidak di-skip & tidak ada player lain)
+    if isStay and State.stayCrystal and State.stayCrystal.Parent then
+        local sc = State.stayCrystal
+        local sKey = getCrystalKey(sc)
+        local sBlocked = State.tempBlocked[sc] and (now - State.tempBlocked[sc]) < 25
+        if not State.unhitRocks[sKey] and not sBlocked and not isOtherPlayerNear(sc)
+            and isCrystalAvailable(sc, true) then
+            return sc, (HRP.Position - sc.Position).Magnitude
+        end
+        State.stayCrystal = nil
+    end
+
+    local bestSolid, bestSolidDist = nil, math.huge
+    local bestRegrow, bestRegrowDist = nil, math.huge
+    local refY = isAll and HRP.Position.Y or State.baseFloorY
+    local maxH = isAll and 18.0 or Config.MaxHeightDiff
+    local minH = isAll and -18.0 or Config.MinHeightDiff
+
     for _, c in ipairs(CrystalFolder:GetChildren()) do
         if c:IsA("BasePart") and c.Name == "crystal" then
             local key = getCrystalKey(c)
@@ -3127,14 +3187,21 @@ local function getNextCrystal()
 
             if not State.unhitRocks[key] and not onTempCooldown then
                 local distFromStart = (c.Position - State.startCenterPos).Magnitude
-                if not State.isZoneLocked or distFromStart <= Config.ZoneRadius then
-                    local heightDiff = c.Position.Y - State.baseFloorY
-                    if heightDiff <= Config.MaxHeightDiff and heightDiff >= -6.0 then
-                        if not isOtherPlayerNear(c) and isCrystalAvailable(c) then
+                if isAll or distFromStart <= Config.ZoneRadius then
+                    local heightDiff = c.Position.Y - refY
+                    if heightDiff <= maxH and heightDiff >= minH then
+                        if not isOtherPlayerNear(c) then
                             local d = (HRP.Position - c.Position).Magnitude
-                            if d < bestDist then
-                                best = c
-                                bestDist = d
+                            if isCrystalAvailable(c, false) then
+                                if d < bestSolidDist then
+                                    bestSolid = c
+                                    bestSolidDist = d
+                                end
+                            elseif isCrystalAvailable(c, true) then
+                                if d < bestRegrowDist then
+                                    bestRegrow = c
+                                    bestRegrowDist = d
+                                end
                             end
                         end
                     end
@@ -3142,7 +3209,22 @@ local function getNextCrystal()
             end
         end
     end
-    return best, bestDist
+
+    if isStay then
+        -- Pilih crystal terdekat (solid maupun yang baru selesai di-mine) lalu kunci sebagai batu STAY
+        local chosen, chosenDist = bestSolid, bestSolidDist
+        if bestRegrow and bestRegrowDist < bestSolidDist then
+            chosen, chosenDist = bestRegrow, bestRegrowDist
+        end
+        State.stayCrystal = chosen
+        return chosen, chosenDist
+    end
+
+    if bestSolid then
+        return bestSolid, bestSolidDist
+    end
+    -- Jika tidak ada crystal solid di zona, langsung standby di crystal terdekat yang sedang regrow
+    return bestRegrow, bestRegrowDist
 end
 
 local function angleDeltaDeg(a, b)
@@ -3158,13 +3240,157 @@ local function facePositionSafe(targetPos)
     end
 end
 
+local function disconnectMineDialConn()
+    if State.mineDialConn then
+        pcall(function() State.mineDialConn:Disconnect() end)
+        State.mineDialConn = nil
+    end
+end
+
+local function abortMiningDial()
+    disconnectMineDialConn()
+    if isMiningDialActive() then
+        if PickaxeRemote then
+            pcall(function() PickaxeRemote:FireServer("Stop") end)
+        end
+        -- Unequip pickaxe langsung memicu EndMining() & SetLocked(false) lokal di MiningLocalScript
+        if isCharReady() then
+            pcall(function() Humanoid:UnequipTools() end)
+        end
+    end
+end
+
+local function walkTowardCrystal(crystal)
+    local startDist = (HRP.Position - crystal.Position).Magnitude
+    local speed = math.max(Humanoid.WalkSpeed, 10)
+    local maxWalkTime = math.clamp((startDist / speed) * 2.2 + 4.0, 6.0, 22.0)
+
+    local walkTime    = 0
+    local lastPos     = HRP.Position
+    local stuckCount  = 0
+    local pathTried   = false
+    local waypoints   = nil
+    local wpIndex     = 1
+
+    local function computeDetourPath()
+        local ok, path = pcall(function()
+            local p = PathfindingService:CreatePath({
+                AgentRadius = 2.2,
+                AgentHeight = 5.0,
+                AgentCanJump = true,
+                WaypointSpacing = 6,
+            })
+            p:ComputeAsync(HRP.Position, crystal.Position)
+            return p
+        end)
+        if ok and path and path.Status == Enum.PathStatus.Success then
+            local wps = path:GetWaypoints()
+            if #wps >= 2 then
+                waypoints = wps
+                wpIndex = 2
+                return true
+            end
+        end
+        return false
+    end
+
+    while State.isMining and not State.tempPauseMine and isCharReady()
+        and crystal.Parent and State.currentTarget == crystal do
+        if isOtherPlayerNear(crystal) then
+            Humanoid:MoveTo(HRP.Position)
+            return "player_near"
+        end
+        if State.zoneMode ~= "STAY" and not isCrystalAvailable(crystal, true) then
+            Humanoid:MoveTo(HRP.Position)
+            return "unavailable"
+        end
+        if isWithinCrystalReach(crystal, 0) then
+            Humanoid:MoveTo(HRP.Position)
+            return "arrived"
+        end
+
+        local moveGoal = crystal.Position
+        if waypoints and waypoints[wpIndex] then
+            local wp = waypoints[wpIndex]
+            local wpFlat = Vector3.new(wp.Position.X - HRP.Position.X, 0, wp.Position.Z - HRP.Position.Z).Magnitude
+            if wpFlat <= 3.5 then
+                wpIndex += 1
+            end
+            if waypoints[wpIndex] then
+                moveGoal = waypoints[wpIndex].Position
+                if waypoints[wpIndex].Action == Enum.PathWaypointAction.Jump then
+                    Humanoid.Jump = true
+                end
+            else
+                waypoints = nil
+            end
+        end
+
+        Humanoid:MoveTo(moveGoal)
+        task.wait(0.05)
+        walkTime += 0.05
+
+        if not isCharReady() then return "dead" end
+
+        if (HRP.Position - lastPos).Magnitude < 0.22 then
+            stuckCount += 1
+            if stuckCount == 6 then
+                Humanoid.Jump = true
+            elseif stuckCount == 12 and not pathTried then
+                pathTried = true
+                if computeDetourPath() then
+                    stuckCount = 0
+                    lastPos = HRP.Position
+                else
+                    -- Coba geser menyamping (strafe) dari rintangan sebelum menyerah
+                    local toTarget = crystal.Position - HRP.Position
+                    local flat = Vector3.new(toTarget.X, 0, toTarget.Z)
+                    local side = flat.Magnitude > 0.1 and Vector3.new(-flat.Z, 0, flat.X).Unit or Vector3.new(1, 0, 0)
+                    Humanoid:MoveTo(HRP.Position + side * 6.5)
+                    Humanoid.Jump = true
+                    task.wait(0.32)
+                    lastPos = HRP.Position
+                end
+            elseif stuckCount >= 32 then
+                -- Blok sementara dulu; hanya masuk permanent skip setelah 2x gagal berturut-turut
+                local key = getCrystalKey(crystal)
+                State.tempBlocked[crystal] = tick()
+                State.rockFailCounts[key] = (State.rockFailCounts[key] or 0) + 1
+                if State.rockFailCounts[key] >= 2 then
+                    State.unhitRocks[key] = true
+                    UI.targetVal.Text = "Nyangkut (Di-skip)"
+                else
+                    UI.targetVal.Text = "Nyangkut (Coba Lain)"
+                end
+                updateGUI("0%", 0)
+
+                local diff = HRP.Position - crystal.Position
+                local moveDir = diff.Magnitude > 0.05 and diff.Unit or Vector3.new(1, 0, 0)
+                Humanoid:MoveTo(HRP.Position + moveDir * 6.5)
+                task.wait(0.4)
+                if isCharReady() then Humanoid:MoveTo(HRP.Position) end
+                return "stuck"
+            end
+        else
+            stuckCount = 0
+            lastPos = HRP.Position
+        end
+
+        if walkTime > maxWalkTime then
+            State.tempBlocked[crystal] = tick()
+            Humanoid:MoveTo(HRP.Position)
+            return "timeout"
+        end
+    end
+    return "aborted"
+end
+
 local function stopMining()
     State.isMining = false
     State.currentTarget = nil
+    State.stayCrystal = nil
     if State.mineTask then task.cancel(State.mineTask); State.mineTask = nil end
-    if isMiningDialActive() and PickaxeRemote then
-        pcall(function() PickaxeRemote:FireServer("Stop") end)
-    end
+    abortMiningDial()
     if isCharReady() then
         Humanoid:MoveTo(HRP.Position)
     end
@@ -3174,6 +3400,7 @@ end
 
 local function startMining(preserveZone)
     if State.mineTask then task.cancel(State.mineTask); State.mineTask = nil end
+    disconnectMineDialConn()
     if not isCharReady() then
         UI.targetVal.Text = "Menunggu Karakter..."
         return
@@ -3186,6 +3413,7 @@ local function startMining(preserveZone)
     if not preserveZone then
         State.baseFloorY     = HRP.Position.Y
         State.startCenterPos = HRP.Position
+        State.stayCrystal    = nil
     end
     updateGUI("0%", 0)
 
@@ -3200,7 +3428,7 @@ local function startMining(preserveZone)
             if State.tempPauseMine then
                 UI.targetVal.Text = "Menunggu (Player)..."
                 updateGUI("0%", 0)
-                task.wait(0.3)
+                task.wait(0.25)
                 continue
             end
 
@@ -3214,73 +3442,29 @@ local function startMining(preserveZone)
 
             if not crystal then
                 UI.targetVal.Text = CrystalFolder and "Menunggu..." or "Crystals tidak ditemukan"
-                task.wait(0.35)
+                task.wait(0.06)
                 continue
             end
 
             UI.targetVal.Text = crystal.Name
 
-            -- Jalan mendekati crystal (lebih responsif & mulai equip saat tiba)
-            local walkTime   = 0
-            local lastPos    = HRP.Position
-            local stuckCount = 0
-            local wasStuck   = false
-
-            while State.isMining and not State.tempPauseMine and isCharReady()
-                and crystal.Parent and State.currentTarget == crystal do
-                if isOtherPlayerNear(crystal) or not isCrystalAvailable(crystal) then
-                    Humanoid:MoveTo(HRP.Position)
-                    break
-                end
-
-                local currentDist = (HRP.Position - crystal.Position).Magnitude
-                if currentDist <= Config.StopDistance then
-                    Humanoid:MoveTo(HRP.Position)
-                    break
-                end
-
-                Humanoid:MoveTo(crystal.Position)
-                task.wait(0.04)
-                walkTime += 0.04
-
-                if not isCharReady() then break end
-
-                if (HRP.Position - lastPos).Magnitude < 0.25 then
-                    stuckCount += 1
-                    if stuckCount >= 8 then Humanoid.Jump = true end
-                    if stuckCount >= 30 then
-                        wasStuck = true
-                        State.tempBlocked[crystal] = tick()
-                        State.unhitRocks[getCrystalKey(crystal)] = true
-                        UI.targetVal.Text = "Nyangkut Tembok!"
-                        updateGUI("0%", 0)
-
-                        local diff = HRP.Position - crystal.Position
-                        local moveDir = diff.Magnitude > 0.05 and diff.Unit or Vector3.new(1, 0, 0)
-                        Humanoid:MoveTo(HRP.Position + moveDir * 6.5)
-                        task.wait(0.45)
-                        if isCharReady() then Humanoid:MoveTo(HRP.Position) end
-                        break
+            -- Jalan mendekati crystal (dengan Pathfinding fallback & jarak adaptif ukuran crystal)
+            if not isWithinCrystalReach(crystal, 0) then
+                local walkRes = walkTowardCrystal(crystal)
+                if walkRes ~= "arrived" then
+                    if walkRes == "stuck" or walkRes == "timeout" then
+                        State.stayCrystal = nil
                     end
-                else
-                    stuckCount = 0
-                    lastPos = HRP.Position
-                end
-
-                if walkTime > 5.0 then
-                    State.tempBlocked[crystal] = tick()
-                    Humanoid:MoveTo(HRP.Position)
-                    break
+                    continue
                 end
             end
 
             if not State.isMining or State.tempPauseMine or not isCharReady()
-                or not crystal.Parent or State.currentTarget ~= crystal or wasStuck then
+                or not crystal.Parent or State.currentTarget ~= crystal then
                 continue
             end
 
-            local finalDist = (HRP.Position - crystal.Position).Magnitude
-            if finalDist > (Config.StopDistance + 1.6) or not isCrystalAvailable(crystal) then
+            if not isWithinCrystalReach(crystal, 0.8) then
                 State.tempBlocked[crystal] = tick()
                 continue
             end
@@ -3295,54 +3479,84 @@ local function startMining(preserveZone)
             facePositionSafe(crystal.Position)
             task.wait(0.02)
 
-            local playerNear = isAnyPlayerNearby(Config.PlayerDetectRadius)
-            local aimPerfect = (State.speedMode == "FAST")
-                or (State.speedMode == "AUTO" and not playerNear)
-
-            if State.speedMode == "AUTO" then
-                if playerNear then
-                    UI.speedBtn.Text = "MODE  ·  AUTO NORMAL (Ada Player)"
-                    UI.speedBtn.TextColor3 = C.MUTED
-                    UI.speedAccent.BackgroundColor3 = C.MUTED
-                else
-                    UI.speedBtn.Text = "MODE  ·  AUTO CEPAT (Sepi)"
-                    UI.speedBtn.TextColor3 = C.AMBER
-                    UI.speedAccent.BackgroundColor3 = C.AMBER
+            local function computeAimPerfect()
+                local pNear = isAnyPlayerNearby(Config.PlayerDetectRadius)
+                if State.speedMode == "AUTO" then
+                    if pNear then
+                        UI.speedBtn.Text = "MODE  ·  AUTO NORMAL (Ada Player)"
+                        UI.speedBtn.TextColor3 = C.MUTED
+                        UI.speedAccent.BackgroundColor3 = C.MUTED
+                    else
+                        UI.speedBtn.Text = "MODE  ·  AUTO CEPAT (Sepi)"
+                        UI.speedBtn.TextColor3 = C.AMBER
+                        UI.speedAccent.BackgroundColor3 = C.AMBER
+                    end
+                    return not pNear
                 end
+                return State.speedMode == "FAST"
             end
+
+            local aimPerfect = computeAimPerfect()
 
             local prompt = crystal:FindFirstChild("MinePrompt")
             if prompt and prompt:IsA("ProximityPrompt") then
-                -- Jika sudah tiba duluan saat WaitRegrow, tunggu hingga prompt siap lalu langsung trigger
-                if not prompt.Enabled then
-                    UI.targetVal.Text = "Siap Mine..."
-                    local regrowWait = tick()
-                    while State.isMining and not State.tempPauseMine and crystal.Parent
-                        and State.currentTarget == crystal and not prompt.Enabled
-                        and (tick() - regrowWait) < 3.2 do
-                        task.wait(0.03)
+                local opened = isMiningDialActive()
+
+                if not opened then
+                    -- Tunggu prompt siap (WaitRegrow selesai) sambil tetap cek player & karakter
+                    if not prompt.Enabled then
+                        UI.targetVal.Text = "Siap Mine..."
+                        local regrowWait = tick()
+                        while State.isMining and not State.tempPauseMine and isCharReady()
+                            and crystal.Parent and State.currentTarget == crystal
+                            and not prompt.Enabled and not isMiningDialActive()
+                            and not isOtherPlayerNear(crystal)
+                            and (tick() - regrowWait) < 4.2 do
+                            task.wait(0.02)
+                        end
+                    end
+                    opened = isMiningDialActive()
+                    if not opened then
+                        if not State.isMining or State.tempPauseMine or not isCharReady()
+                            or not crystal.Parent or State.currentTarget ~= crystal
+                            or isOtherPlayerNear(crystal) or not prompt.Enabled then
+                            continue
+                        end
+                        if not isWithinCrystalReach(crystal, 0.8) then
+                            continue
+                        end
+                        UI.targetVal.Text = crystal.Name
+
+                        -- Trigger MinePrompt (dengan 1x retry cepat bila ping spike)
+                        for attempt = 1, 2 do
+                            if type(fireproximityprompt) == "function" then
+                                pcall(fireproximityprompt, prompt)
+                            else
+                                UI.targetVal.Text = "Tekan E pada Crystal"
+                            end
+
+                            local waitStart = tick()
+                            while State.isMining and not State.tempPauseMine and not isMiningDialActive()
+                                and (tick() - waitStart) < 0.85 do
+                                task.wait(0.02)
+                            end
+                            if isMiningDialActive() then
+                                opened = true
+                                break
+                            end
+                            if not State.isMining or State.tempPauseMine or not prompt.Enabled then
+                                break
+                            end
+                        end
                     end
                 end
-                if not State.isMining or State.tempPauseMine or not crystal.Parent
-                    or State.currentTarget ~= crystal or not prompt.Enabled then
-                    continue
-                end
-                UI.targetVal.Text = crystal.Name
 
-                -- Trigger MinePrompt lalu swing cepat tepat di PerfectArc (0.605s cooldown, zero missed revolution)
-                if type(fireproximityprompt) == "function" then
-                    pcall(fireproximityprompt, prompt)
-                else
-                    UI.targetVal.Text = "Tekan E pada Crystal"
-                end
-
-                local waitStart = tick()
-                while State.isMining and not State.tempPauseMine and not isMiningDialActive() and (tick() - waitStart) < 1.2 do
-                    task.wait(0.02)
-                end
-
-                local holder = getMiningDialHolder()
+                local holder = opened and getMiningDialHolder() or nil
                 if holder and holder.Visible then
+                    -- Sukses buka dial -> reset fail count batu ini
+                    State.rockFailCounts[getCrystalKey(crystal)] = nil
+
+                    local dial       = holder:FindFirstChild("Dial")
                     local zone       = holder:FindFirstChild("Zone")
                     local goodArc    = zone and zone:FindFirstChild("GoodArc")
                     local perfectArc = zone and zone:FindFirstChild("PerfectArc")
@@ -3353,35 +3567,89 @@ local function startMining(preserveZone)
                     local feedback   = center and center:FindFirstChild("Feedback")
 
                     local lastSwingAt = 0
-                    local cracked = false
+                    local lastRotAt   = os.clock()
+                    local smoothDt    = 0.016
+                    local lastPct     = -1
+                    local lastAimChk  = tick()
+                    local cracked     = false
 
+                    -- Hook langsung perubahan needle.Rotation (sinkron tepat setelah MiningLocalScript.OnRenderStep,
+                    -- menghilangkan lag 1 frame LIFO RenderStepped yang dulu menyebabkan MISS di sisi +5.8°)
+                    disconnectMineDialConn()
+                    if needle and goodArc and perfectArc then
+                        State.mineDialConn = needle:GetPropertyChangedSignal("Rotation"):Connect(function()
+                            if not State.isMining or State.tempPauseMine or cracked then return end
+                            if not holder.Parent or not holder.Visible or State.currentTarget ~= crystal then return end
+
+                            local nowClk = os.clock()
+                            local dt = nowClk - lastRotAt
+                            lastRotAt = nowClk
+                            if dt > 0.002 and dt < 0.12 then
+                                smoothDt = smoothDt * 0.7 + dt * 0.3
+                            end
+
+                            -- Hormati cooldown normal (0.605s) & penalti miss game (Dial.BackgroundTransparency > 0.45)
+                            if (nowClk - lastSwingAt) < 0.605 then return end
+                            if dial and dial.BackgroundTransparency > 0.45 then return end
+
+                            -- Game eval (MiningLocalScript):
+                            -- Perfect = PerfectArc [-6.12°, +6.12°], early Good = [-43.2°, -6.12°), MISS cliff = +7.56°!
+                            -- Jendela asimetris [-5.7°, +2.5°]: 100% Perfect di FPS normal & margin aman ~16.5ms dari MISS.
+                            local shouldSwing = false
+                            if aimPerfect then
+                                local sd = angleDeltaDeg(needle.Rotation, perfectArc.Rotation)
+                                if sd >= -5.7 and sd <= 2.5 then
+                                    shouldSwing = true
+                                elseif smoothDt * 306 > 7.8 and sd >= -10.5 and sd < -5.7 and (sd + smoothDt * 306) > 2.5 then
+                                    -- Fallback aman FPS rendah (<40 FPS): ambil Good aman daripada skip/miss
+                                    shouldSwing = true
+                                end
+                            else
+                                -- Mode GOOD (stealth): [-16°, +6°] relatif GoodArc (100% Good, tidak nyentuh Miss/Perfect)
+                                local sdGood = angleDeltaDeg(needle.Rotation, goodArc.Rotation)
+                                if sdGood >= -16.0 and sdGood <= 6.0 then
+                                    shouldSwing = true
+                                end
+                            end
+
+                            if shouldSwing then
+                                lastSwingAt = nowClk
+                                pickaxe.Enabled = true
+                                pcall(function() pickaxe:Activate() end)
+                            end
+                        end)
+                    end
+
+                    -- Loop ringan untuk pantau progress UI (tanpa spam 4 Tween/frame!) & deteksi CRACKED
                     while State.isMining and not State.tempPauseMine and holder.Parent and holder.Visible do
                         if State.currentTarget ~= crystal then
-                            if PickaxeRemote then pcall(function() PickaxeRemote:FireServer("Stop") end) end
+                            abortMiningDial()
                             break
                         end
 
                         local frac = fill and fill.Size.X.Scale or 0
-                        updateGUI(string.format("%d%%", math.floor(frac * 100 + 0.5)), frac)
+                        local pct = math.floor(math.clamp(frac, 0, 1) * 100 + 0.5)
+                        if pct ~= lastPct then
+                            lastPct = pct
+                            UI.hitVal.Text = pct .. "%"
+                            UI.hitBarFill.Size = UDim2.new(math.clamp(frac, 0, 1), 0, 1, 0)
+                        end
 
-                        if frac >= 0.99 or (feedback and feedback.Visible and feedback.Text == "CRACKED!") then
+                        -- Game hanya memanggil Finish(true) saat u171 >= 1 (CRACKED!); jangan keluar prematur di 0.99!
+                        if (feedback and feedback.Visible and feedback.Text == "CRACKED!") or frac >= 0.9999 then
                             cracked = true
                             break
                         end
 
-                        if needle and goodArc and perfectArc and (tick() - lastSwingAt) >= 0.605 then
-                            local targetArc = aimPerfect and perfectArc or goodArc
-                            local tolerance = aimPerfect and 5.8 or 16.0
-                            local delta = math.abs(angleDeltaDeg(needle.Rotation, targetArc.Rotation))
-                            if delta <= tolerance then
-                                lastSwingAt = tick()
-                                pickaxe.Enabled = true
-                                pcall(function() pickaxe:Activate() end)
-                            end
+                        if (tick() - lastAimChk) >= 0.25 then
+                            lastAimChk = tick()
+                            aimPerfect = computeAimPerfect()
                         end
 
-                        RunService.RenderStepped:Wait()
+                        task.wait(0.03)
                     end
+
+                    disconnectMineDialConn()
 
                     -- Tunggu animasi CRACKED & unlock movement dari MiningLocalScript selesai sebelum jalan
                     if cracked or (crystal.Parent and (crystal.LocalTransparencyModifier or 0) >= 0.9) then
@@ -3389,7 +3657,7 @@ local function startMining(preserveZone)
                         playSfx("mined")
                         updateGUI("100%", 1)
                         local waitEnd = tick()
-                        while holder.Parent and holder.Visible and (tick() - waitEnd) < 1.3 do
+                        while State.isMining and holder.Parent and holder.Visible and (tick() - waitEnd) < 1.3 do
                             task.wait(0.03)
                         end
                     end
@@ -3457,11 +3725,12 @@ UI.skipBtn.MouseButton1Click:Connect(function()
         local key = getCrystalKey(State.currentTarget)
         State.unhitRocks[key] = true
         State.tempBlocked[State.currentTarget] = tick()
+        if State.stayCrystal == State.currentTarget then
+            State.stayCrystal = nil
+        end
         UI.targetVal.Text = "Di-skip!"
         updateGUI("0%", 0)
-        if isMiningDialActive() and PickaxeRemote then
-            pcall(function() PickaxeRemote:FireServer("Stop") end)
-        end
+        abortMiningDial()
         if isCharReady() then Humanoid:MoveTo(HRP.Position) end
         State.currentTarget = nil
     end
@@ -3484,6 +3753,8 @@ UI.resetBtn.MouseButton1Click:Connect(function()
     playSfx("toggle_off")
     State.unhitRocks = {}
     State.tempBlocked = {}
+    State.rockFailCounts = {}
+    State.stayCrystal = nil
     updateGUI("0%", 0)
     UI.targetVal.Text = "Reset Selesai"
 end)
@@ -3583,4 +3854,4 @@ end)
 updateGUI("0%", 0)
 updateFishStatus()
 updateRadarBadge()
-print("[Xill HUB ]")
+print("[Xill HUB]")
