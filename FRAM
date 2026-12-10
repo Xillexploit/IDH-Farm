@@ -97,6 +97,8 @@ local Config = {
 
 local State = {
     isMining             = false,
+    pendingStopMining    = false,
+    minePromptSentAt     = 0,
     speedMode            = "AUTO",
     isZoneLocked         = true,
     zoneMode             = "LOCKED", -- "LOCKED" | "STAY" | "ALL"
@@ -112,6 +114,14 @@ local State = {
     baseFloorY           = HRP.Position.Y,
     startCenterPos       = HRP.Position,
     currentTarget        = nil,
+
+    antiLostStreak       = true,
+    pendingStopFish      = false,
+    pendingUnload        = false,
+    rodReelingSoon       = false,
+    rodReelingSoonAt     = 0,
+    rodEventHooked       = false,
+    fishFinishTask       = nil,
 
     autoFishActive       = false,
     autoReelOnlyActive   = false,
@@ -263,6 +273,7 @@ local function saveConfig()
                     sfxEnabled     = State.sfxEnabled,
                     espEnabled     = State.espEnabled,
                     autoKickAdmin  = State.autoKickAdmin,
+                    antiLostStreak = State.antiLostStreak,
                 },
             }
             writefile(Config.FileName, HttpService:JSONEncode(payload))
@@ -298,6 +309,7 @@ local function loadConfig(applyUi)
                         if type(u.sfxEnabled) == "boolean" then State.sfxEnabled = u.sfxEnabled end
                         if type(u.espEnabled) == "boolean" then State.espEnabled = u.espEnabled end
                         if type(u.autoKickAdmin) == "boolean" then State.autoKickAdmin = u.autoKickAdmin end
+                        if type(u.antiLostStreak) == "boolean" then State.antiLostStreak = u.antiLostStreak end
                         if applyUi and UI.syncAllSettings then
                             UI.syncAllSettings()
                         end
@@ -344,6 +356,17 @@ local function isReelingActive()
     return rg ~= nil and rg.Enabled == true
 end
 
+local function hasActiveBobber()
+    return workspace:FindFirstChild("Pelampung-" .. LocalPlayer.Name) ~= nil
+end
+
+local function isFishingBusy()
+    if State.rodReelingSoon and not isReelingActive() and (tick() - State.rodReelingSoonAt) > 3.5 then
+        State.rodReelingSoon = false
+    end
+    return isReelingActive() or State.rodReelingSoon or hasActiveBobber()
+end
+
 local function getMiningDialHolder()
     local mg = PlayerGui:FindFirstChild("Mining")
     if not mg then return nil end
@@ -354,6 +377,27 @@ local function isMiningDialActive()
     local holder = getMiningDialHolder()
     return holder ~= nil and holder.Visible == true
 end
+
+local function isMiningBusy()
+    return isMiningDialActive() or (State.minePromptSentAt > 0 and (tick() - State.minePromptSentAt) < 1.0)
+end
+
+local function hookRodStreakListener()
+    if State.rodEventHooked then return end
+    RodRemote = RodRemote or resolveRemoteEvent("Rod")
+    if not RodRemote then return end
+    State.rodEventHooked = true
+    trackConn(RodRemote.OnClientEvent:Connect(function(ev)
+        if ev == "StartReeling" then
+            State.rodReelingSoon = true
+            State.rodReelingSoonAt = tick()
+        elseif ev == "StopShake" then
+            State.rodReelingSoon = false
+        end
+    end))
+end
+
+hookRodStreakListener()
 
 trackConn(LocalPlayer.Idled:Connect(function()
     if State.afkModeActive and (State.autoFishActive or State.autoReelOnlyActive) then
@@ -1310,7 +1354,7 @@ local function createToggleRow(parent, yPos, title, subtitle, key, onChange, row
 
     local tLbl = Instance.new("TextLabel")
     tLbl.Size = UDim2.new(1, -68, 0, 14)
-    tLbl.Position = UDim2.new(0, 13, 0, h <= 38 and 5 or 7)
+    tLbl.Position = UDim2.new(0, 13, 0, h <= 35 and 4 or (h <= 38 and 5 or 7))
     tLbl.BackgroundTransparency = 1
     tLbl.Text = title
     tLbl.TextColor3 = C.TEXT
@@ -1322,7 +1366,7 @@ local function createToggleRow(parent, yPos, title, subtitle, key, onChange, row
 
     local sLbl = Instance.new("TextLabel")
     sLbl.Size = UDim2.new(1, -68, 0, 13)
-    sLbl.Position = UDim2.new(0, 13, 0, h <= 38 and 20 or 23)
+    sLbl.Position = UDim2.new(0, 13, 0, h <= 35 and 19 or (h <= 38 and 20 or 23))
     sLbl.BackgroundTransparency = 1
     sLbl.Text = subtitle
     sLbl.TextColor3 = C.MUTED
@@ -1814,16 +1858,19 @@ local function isAnyFishActive()
 end
 
 local function refreshHeaderDot()
+    local finishing = State.pendingStopMining or State.pendingStopFish or State.pendingUnload
     local anyActive = State.isMining or isAnyFishActive()
+    local dotCol = finishing and C.AMBER or (anyActive and C.MINT or C.SKY)
+    local strokeCol = finishing and C.AMBER or (anyActive and C.MINT or C.RIM)
     TweenService:Create(UI.hdrDot, TW.FAST, {
-        BackgroundColor3 = anyActive and C.MINT or C.SKY,
+        BackgroundColor3 = dotCol,
     }):Play()
     TweenService:Create(UI.hdrBadgeStroke, TW.FAST, {
-        Color = anyActive and C.MINT or C.RIM,
+        Color = strokeCol,
     }):Play()
     if UI.miniDot then
         TweenService:Create(UI.miniDot, TW.FAST, {
-            BackgroundColor3 = anyActive and C.MINT or C.SKY,
+            BackgroundColor3 = dotCol,
         }):Play()
     end
 end
@@ -1849,17 +1896,20 @@ local function updateGUI(hitText, ratioOverride)
     TweenService:Create(UI.hitBarFill, TW.FAST, { Size = UDim2.new(ratio, 0, 1, 0) }):Play()
 
     if State.isMining then
+        local finishing = State.pendingStopMining
         local paused = State.tempPauseMine
-        UI.statusVal.Text = paused and "PAUSED · PLAYER" or "MINING AKTIF"
-        UI.statusVal.TextColor3 = paused and C.AMBER or C.MINT
-        UI.statusDot.BackgroundColor3 = paused and C.AMBER or C.MINT
-        UI.targetAccent.BackgroundColor3 = paused and C.AMBER or C.MINT
-        UI.statusStroke.Color = paused and C.AMBER or C.MINT
+        local col = (finishing or paused) and C.AMBER or C.MINT
+        UI.statusVal.Text = finishing and "FINISHING · ANTI-LOST"
+            or (paused and "PAUSED · PLAYER" or "MINING AKTIF")
+        UI.statusVal.TextColor3 = col
+        UI.statusDot.BackgroundColor3 = col
+        UI.targetAccent.BackgroundColor3 = col
+        UI.statusStroke.Color = col
         UI.statusStroke.Transparency = 0.55
-        UI.startBtn.Text = "⏹  STOP MINING  [F]"
+        UI.startBtn.Text = finishing and "⏳  FINISHING BATU... (ANTI-LOST)" or "⏹  STOP MINING  [F]"
         UI.startBtn.TextColor3 = C.TEXT
         UI.startGrad.Color = TW.GRAD_STOP
-        UI.startStroke.Color = C.ROSE
+        UI.startStroke.Color = finishing and C.AMBER or C.ROSE
         if not UI.pulseActive then
             UI.pulseActive = true
             UI.statusPulse.Size = UDim2.fromOffset(7, 7)
@@ -1908,6 +1958,12 @@ local function updateFishStatus()
             UI.fishStatusStroke.Color = C.SKY
             UI.fishStatusStroke.Transparency = 0.55
         end
+    elseif State.pendingStopFish then
+        UI.fishStatusVal.Text = "FINISHING IKAN · ANTI-LOST"
+        UI.fishStatusVal.TextColor3 = C.AMBER
+        UI.fishStatusDot.BackgroundColor3 = C.AMBER
+        UI.fishStatusStroke.Color = C.AMBER
+        UI.fishStatusStroke.Transparency = 0.55
     else
         UI.fishStatusVal.Text = "FISHING IDLE"
         UI.fishStatusVal.TextColor3 = C.MUTED
@@ -1940,10 +1996,10 @@ end
 -- TAB 2: FISHING UI & LOGIC (2 MODE: FULL AUTO & AUTO REEL ONLY)
 -- =====================================================
 local function syncReelRender()
-    if isAnyFishActive() then
+    if isAnyFishActive() or State.pendingStopFish then
         if not State.fishRenderConn then
             State.fishRenderConn = RunService.RenderStepped:Connect(function()
-                if not isAnyFishActive() then return end
+                if not (isAnyFishActive() or State.pendingStopFish) then return end
                 local g = PlayerGui:FindFirstChild("Reeling")
                 if g and g.Enabled then
                     local mf = g:FindFirstChild("MainFrame")
@@ -1969,25 +2025,81 @@ local function syncReelRender()
     end
 end
 
-local function stopAF()
-    State.autoFishActive = false
-    if State.fishTask then task.cancel(State.fishTask); State.fishTask = nil end
+local function finalizeFishStopIfIdle(forceNow)
+    if forceNow or not State.antiLostStreak or not isFishingBusy() then
+        State.pendingStopFish = false
+        if State.fishFinishTask then
+            pcall(task.cancel, State.fishFinishTask)
+            State.fishFinishTask = nil
+        end
+        syncReelRender()
+        updateFishStatus()
+        return
+    end
+
+    -- Anti-Lost Streak aktif: jaga auto-reeling tetap berjalan sampai ikan/pelampung aktif selesai 100%
+    State.pendingStopFish = true
     syncReelRender()
     updateFishStatus()
+    if State.fishFinishTask then return end
+
+    State.fishFinishTask = task.spawn(function()
+        while State.pendingStopFish and not State.unloading do
+            task.wait(0.08)
+            if isAnyFishActive() then
+                State.pendingStopFish = false
+                State.fishFinishTask = nil
+                syncReelRender()
+                updateFishStatus()
+                return
+            end
+            if not isFishingBusy() then
+                -- Grace check 0.35s agar jika StartReeling masuk persis saat pelampung hilang tetap tertangkap
+                task.wait(0.35)
+                if not isFishingBusy() and not isAnyFishActive() then
+                    State.pendingStopFish = false
+                    State.fishFinishTask = nil
+                    syncReelRender()
+                    updateFishStatus()
+                    return
+                end
+            end
+        end
+        State.fishFinishTask = nil
+    end)
 end
 
-local function stopAutoReelOnly()
+local function stopAF(forceNow)
+    State.autoFishActive = false
+    if State.fishTask then task.cancel(State.fishTask); State.fishTask = nil end
+    if isAnyFishActive() then
+        syncReelRender()
+        updateFishStatus()
+    else
+        finalizeFishStopIfIdle(forceNow)
+    end
+end
+
+local function stopAutoReelOnly(forceNow)
     State.autoReelOnlyActive = false
-    syncReelRender()
-    updateFishStatus()
+    if isAnyFishActive() then
+        syncReelRender()
+        updateFishStatus()
+    else
+        finalizeFishStopIfIdle(forceNow)
+    end
 end
 
 local function startAutoReelOnly()
+    hookRodStreakListener()
+    State.pendingStopFish = false
+    if State.fishFinishTask then pcall(task.cancel, State.fishFinishTask); State.fishFinishTask = nil end
     if State.autoFishActive then
         if State.toggleSetters["AutoFish"] then
             State.toggleSetters["AutoFish"](false, true)
         end
-        stopAF()
+        State.autoFishActive = false
+        if State.fishTask then task.cancel(State.fishTask); State.fishTask = nil end
     end
     State.autoReelOnlyActive = true
     if State.afkModeActive and HRP and HRP.Parent then
@@ -1998,13 +2110,16 @@ local function startAutoReelOnly()
 end
 
 local function startAF()
+    hookRodStreakListener()
+    State.pendingStopFish = false
+    if State.fishFinishTask then pcall(task.cancel, State.fishFinishTask); State.fishFinishTask = nil end
     if State.autoReelOnlyActive then
         if State.toggleSetters["AutoReelOnly"] then
             State.toggleSetters["AutoReelOnly"](false, true)
         end
         State.autoReelOnlyActive = false
     end
-    stopAF()
+    if State.fishTask then task.cancel(State.fishTask); State.fishTask = nil end
     State.autoFishActive = true
     if State.afkModeActive and HRP and HRP.Parent then
         State.afkOrigin = HRP.Position
@@ -2081,12 +2196,15 @@ local function startProt()
         local now = tick()
         if (now - lastCheck) < 0.15 then return end
         lastCheck = now
-        if not isAnyFishActive() or (State.tempPauseFish and not isReelingActive()) then
+        if State.pendingStopFish or (State.antiLostStreak and isFishingBusy()) then
+            return
+        end
+        if not isAnyFishActive() or (State.tempPauseFish and not isFishingBusy()) then
             local c = LocalPlayer.Character
             local h = c and c:FindFirstChildOfClass("Humanoid")
             if h then
                 for _, t in ipairs(c:GetChildren()) do
-                    if t:IsA("Tool") and t.Name:find("Rod") then
+                    if t:IsA("Tool") and t.Name:lower():find("rod") then
                         h:UnequipTools()
                         break
                     end
@@ -2590,7 +2708,7 @@ do
     local safetyPage = tabPages["SAFETY"]
 
     local safetyStatusBar = Instance.new("Frame")
-    safetyStatusBar.Size = UDim2.new(1, -24, 0, 28)
+    safetyStatusBar.Size = UDim2.new(1, -24, 0, 26)
     safetyStatusBar.Position = UDim2.new(0, 12, 0, 0)
     safetyStatusBar.BackgroundColor3 = C.SURFACE
     safetyStatusBar.BackgroundTransparency = State.cardTransp
@@ -2638,24 +2756,28 @@ do
     UI.radarBadge = radarBadge
     UI.radarBadgeStroke = addStroke(radarBadge, C.RIM, 1, 0.75)
 
-    createToggleRow(safetyPage, 34, "ADMIN ESP (LIVE WEB)", "Box ESP Group Indo Hangout [=]", "AdminEsp", function(on)
-        setAdminEspEnabled(on)
-    end, 38)
+    createToggleRow(safetyPage, 30, "ANTI-LOST STREAK", "Selesaikan batu/ikan sebelum off (aman)", "AntiLostStreak", function(on)
+        State.antiLostStreak = on
+    end, 35)
 
-    createToggleRow(safetyPage, 77, "AUTO-KICK ADMIN", "Auto keluar jika staff/admin masuk", "AutoKickAdmin", function(on)
+    createToggleRow(safetyPage, 69, "ADMIN ESP (LIVE WEB)", "Box ESP Group Indo Hangout [=]", "AdminEsp", function(on)
+        setAdminEspEnabled(on)
+    end, 35)
+
+    createToggleRow(safetyPage, 108, "AUTO-KICK ADMIN", "Auto keluar jika staff/admin masuk", "AutoKickAdmin", function(on)
         State.autoKickAdmin = on
         if on then
             for _, plr in ipairs(Players:GetPlayers()) do
                 task.spawn(checkAndKickAdmin, plr)
             end
         end
-    end, 38)
+    end, 35)
 
-    createToggleRow(safetyPage, 120, "ANTI-GAMEPASS (TROLL)", "Hapus tali, bom, stun & body mover", "AntiGP", function(on)
+    createToggleRow(safetyPage, 147, "ANTI-GAMEPASS (TROLL)", "Hapus tali, bom, stun & body mover", "AntiGP", function(on)
         if on then startGP() else stopGP() end
-    end, 38)
+    end, 35)
 
-    createToggleRow(safetyPage, 163, "ANTI-PLAYER + 3D RING", "Deteksi player sekitar (ring 3D soft)", "AntiPlayer", function(on)
+    createToggleRow(safetyPage, 186, "ANTI-PLAYER + 3D RING", "Deteksi player sekitar (ring 3D soft)", "AntiPlayer", function(on)
         State.autoRejoinEnabled = on
         if not on then
             State.tempPauseFish = false
@@ -2666,11 +2788,12 @@ do
             updateGUI()
         end
         updateRadarBadge()
-    end, 38)
+    end, 35)
 
     local antiModeBtn, _, antiModeAccent = createSelectorBtn(
-        safetyPage, 207, "MODE  ·  REJOIN SERVER", C.CREAM_GOLD, C.CREAM_GOLD
+        safetyPage, 226, "MODE  ·  REJOIN SERVER", C.CREAM_GOLD, C.CREAM_GOLD
     )
+    antiModeBtn.Size = UDim2.new(1, -24, 0, 26)
     antiModeBtn.MouseButton1Click:Connect(function()
         playSfx("click")
         if State.antiPlayerMode == "Rejoin" then
@@ -2691,17 +2814,17 @@ do
         end
     end)
 
-    createSliderCard(safetyPage, 241, "DETEKSI RADIUS", 1, 150, State.detectRadius, function(v)
+    createSliderCard(safetyPage, 257, "DETEKSI RADIUS", 1, 150, State.detectRadius, function(v)
         return tostring(v) .. " studs"
     end, function(raw)
         State.detectRadius = math.floor(raw + 0.5)
         updateRadarBadge()
         return State.detectRadius
-    end, 50)
+    end, 48)
 
     local forceRejoinBtn = Instance.new("TextButton")
-    forceRejoinBtn.Size = UDim2.new(1, -24, 0, 36)
-    forceRejoinBtn.Position = UDim2.new(0, 12, 0, 297)
+    forceRejoinBtn.Size = UDim2.new(1, -24, 0, 32)
+    forceRejoinBtn.Position = UDim2.new(0, 12, 0, 310)
     forceRejoinBtn.Text = "FORCE REJOIN SERVER"
     forceRejoinBtn.TextColor3 = C.DARK_INK
     forceRejoinBtn.Font = Enum.Font.GothamBold
@@ -2723,7 +2846,18 @@ do
 
     forceRejoinBtn.MouseButton1Click:Connect(function()
         playSfx("notify")
-        rejoinServer()
+        if State.antiLostStreak and (isMiningBusy() or isFishingBusy()) then
+            forceRejoinBtn.Text = "MENUNGGU SELESAI (ANTI-LOST)..."
+            task.spawn(function()
+                local t0 = tick()
+                while (isMiningBusy() or isFishingBusy()) and (tick() - t0) < 15 do
+                    task.wait(0.08)
+                end
+                rejoinServer()
+            end)
+        else
+            rejoinServer()
+        end
     end)
 end
 
@@ -2947,6 +3081,7 @@ do
         if State.toggleSetters["SfxToggle"] then State.toggleSetters["SfxToggle"](State.sfxEnabled, true) end
         if State.toggleSetters["AdminEsp"] then State.toggleSetters["AdminEsp"](State.espEnabled, true) end
         if State.toggleSetters["AutoKickAdmin"] then State.toggleSetters["AutoKickAdmin"](State.autoKickAdmin, true) end
+        if State.toggleSetters["AntiLostStreak"] then State.toggleSetters["AntiLostStreak"](State.antiLostStreak, true) end
     end
 end
 
@@ -2972,25 +3107,29 @@ do
             awayTimer = 0
             if State.antiPlayerMode == "Rejoin" then
                 local now = tick()
-                if not isReelingActive() and (not State.rejoined or now >= State.rejoinCooldownUntil) then
+                local busy = State.antiLostStreak and (isFishingBusy() or isMiningBusy()) or isReelingActive()
+                if not busy and (not State.rejoined or now >= State.rejoinCooldownUntil) then
                     State.rejoined = true
                     State.rejoinCooldownUntil = now + 8.0
                     playSfx("notify")
                     rejoinServer()
                 end
             elseif State.antiPlayerMode == "StopFish" then
-                if not isReelingActive() and not State.tempPauseFish then
+                local fishBusy = State.antiLostStreak and isFishingBusy() or isReelingActive()
+                if not fishBusy and not State.tempPauseFish then
                     State.tempPauseFish = true
                     playSfx("notify")
                     updateFishStatus()
                 end
             elseif State.antiPlayerMode == "StopAll" then
                 local changed = false
-                if not isReelingActive() and not State.tempPauseFish then
+                local fishBusy = State.antiLostStreak and isFishingBusy() or isReelingActive()
+                if not fishBusy and not State.tempPauseFish then
                     State.tempPauseFish = true
                     changed = true
                 end
-                if not State.tempPauseMine then
+                local mineBusy = State.antiLostStreak and isMiningBusy()
+                if not mineBusy and not State.tempPauseMine then
                     State.tempPauseMine = true
                     changed = true
                     if isMiningDialActive() then
@@ -3385,11 +3524,27 @@ local function walkTowardCrystal(crystal)
     return "aborted"
 end
 
-local function stopMining()
+local function stopMining(forceNow)
+    -- Anti-Lost Streak: jika dial mining sedang aktif, JANGAN matikan paksa (tunggu sampai CRACKED!)
+    if not forceNow and State.antiLostStreak and State.isMining and isMiningBusy() then
+        State.pendingStopMining = true
+        UI.targetVal.Text = "Anti-Lost: Selesaikan Batu..."
+        updateGUI(UI.hitVal and UI.hitVal.Text or "0%")
+        return
+    end
+
+    State.pendingStopMining = false
     State.isMining = false
     State.currentTarget = nil
     State.stayCrystal = nil
-    if State.mineTask then task.cancel(State.mineTask); State.mineTask = nil end
+    State.minePromptSentAt = 0
+    if State.mineTask then
+        local t = State.mineTask
+        State.mineTask = nil
+        if t ~= coroutine.running() then
+            pcall(task.cancel, t)
+        end
+    end
     abortMiningDial()
     if isCharReady() then
         Humanoid:MoveTo(HRP.Position)
@@ -3399,6 +3554,7 @@ local function stopMining()
 end
 
 local function startMining(preserveZone)
+    State.pendingStopMining = false
     if State.mineTask then task.cancel(State.mineTask); State.mineTask = nil end
     disconnectMineDialConn()
     if not isCharReady() then
@@ -3419,6 +3575,11 @@ local function startMining(preserveZone)
 
     State.mineTask = task.spawn(function()
         while State.isMining do
+            if State.pendingStopMining and not isMiningBusy() then
+                stopMining(true)
+                return
+            end
+
             if not isCharReady() then
                 UI.targetVal.Text = "Menunggu Respawn..."
                 task.wait(0.5)
@@ -3529,7 +3690,9 @@ local function startMining(preserveZone)
 
                         -- Trigger MinePrompt (dengan 1x retry cepat bila ping spike)
                         for attempt = 1, 2 do
+                            if State.pendingStopMining then break end
                             if type(fireproximityprompt) == "function" then
+                                State.minePromptSentAt = tick()
                                 pcall(fireproximityprompt, prompt)
                             else
                                 UI.targetVal.Text = "Tekan E pada Crystal"
@@ -3541,12 +3704,16 @@ local function startMining(preserveZone)
                                 task.wait(0.02)
                             end
                             if isMiningDialActive() then
+                                State.minePromptSentAt = 0
                                 opened = true
                                 break
                             end
-                            if not State.isMining or State.tempPauseMine or not prompt.Enabled then
+                            if not State.isMining or State.tempPauseMine or State.pendingStopMining or not prompt.Enabled then
                                 break
                             end
+                        end
+                        if not opened then
+                            State.minePromptSentAt = 0
                         end
                     end
                 end
@@ -3662,8 +3829,18 @@ local function startMining(preserveZone)
                         end
                     end
                     updateGUI("0%", 0)
+
+                    -- Jika user sudah klik STOP saat dial aktif (Anti-Lost Streak), matikan dengan aman sekarang!
+                    if State.pendingStopMining then
+                        stopMining(true)
+                        return
+                    end
                 else
                     State.tempBlocked[crystal] = tick()
+                    if State.pendingStopMining then
+                        stopMining(true)
+                        return
+                    end
                 end
             else
                 -- Fallback sistem lama (Hit 3x)
@@ -3709,8 +3886,14 @@ end
 -- =====================================================
 local function toggleMiningAction()
     if State.isMining then
+        if State.pendingStopMining then
+            -- Sudah menunggu CRACKED (Anti-Lost); jangan double-tap force abort!
+            playSfx("hover")
+            UI.targetVal.Text = "Anti-Lost: Selesaikan Batu..."
+            return
+        end
         playSfx("close")
-        stopMining()
+        stopMining(false)
     else
         playSfx("toggle_on")
         startMining(false)
@@ -3727,6 +3910,11 @@ UI.skipBtn.MouseButton1Click:Connect(function()
         State.tempBlocked[State.currentTarget] = tick()
         if State.stayCrystal == State.currentTarget then
             State.stayCrystal = nil
+        end
+        if State.antiLostStreak and isMiningBusy() then
+            -- Anti-Lost Streak: selesaikan batu yang sedang di-dial dulu, baru pindah ke batu lain
+            UI.targetVal.Text = "Skip setelah CRACKED..."
+            return
         end
         UI.targetVal.Text = "Di-skip!"
         updateGUI("0%", 0)
@@ -3761,10 +3949,38 @@ end)
 
 local function unload(immediate)
     if State.unloading then return end
+
+    -- Anti-Lost Streak saat user klik UNLOAD / X: tunggu batu/ikan aktif selesai dulu agar streak aman!
+    if not immediate and State.antiLostStreak and (isMiningBusy() or isFishingBusy()) then
+        if State.pendingUnload then return end
+        State.pendingUnload = true
+        if State.isMining then stopMining(false) end
+        if State.autoFishActive then
+            if State.toggleSetters["AutoFish"] then State.toggleSetters["AutoFish"](false, true) end
+            stopAF(false)
+        end
+        if State.autoReelOnlyActive then
+            if State.toggleSetters["AutoReelOnly"] then State.toggleSetters["AutoReelOnly"](false, true) end
+            stopAutoReelOnly(false)
+        end
+        UI.targetVal.Text = "Unload setelah selesai..."
+        refreshHeaderDot()
+        task.spawn(function()
+            local t0 = tick()
+            while (isMiningBusy() or isFishingBusy()) and (tick() - t0) < 15 do
+                task.wait(0.08)
+            end
+            State.pendingUnload = false
+            unload(true)
+        end)
+        return
+    end
+
     State.unloading = true
-    stopMining()
-    stopAF()
-    stopAutoReelOnly()
+    State.pendingUnload = false
+    stopMining(true)
+    stopAF(true)
+    stopAutoReelOnly(true)
     stopProt()
     stopAFK()
     stopGP()
@@ -3831,10 +4047,10 @@ trackConn(LocalPlayer.CharacterAdded:Connect(function(char)
         task.wait(1)
         if not State.unloading and sg and sg.Parent then createVisualRing(char) end
     end)
-    if State.isMining then
+    if State.isMining and not State.pendingStopMining then
         task.spawn(function()
             task.wait(2)
-            if State.isMining and not State.unloading then
+            if State.isMining and not State.pendingStopMining and not State.unloading then
                 startMining(true)
             end
         end)
