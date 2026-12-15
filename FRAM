@@ -173,7 +173,6 @@ local State = {
     -- Christmas / Winter Event State
     ev                   = {
         autoFarmGift   = false,
-        instantE       = true,
         giftEsp        = true,
         autoAcceptGift = true,
         antiSnowSpin   = true,
@@ -325,7 +324,6 @@ local function saveConfig()
                     antiGamepass   = State.antiGamepassActive,
                     mineSpeedMode  = State.speedMode,
                     fishNatural    = State.fishNatural,
-                    evInstantE     = State.ev.instantE,
                     evGiftEsp      = State.ev.giftEsp,
                     evAutoAccept   = State.ev.autoAcceptGift,
                     evAntiSnow     = State.ev.antiSnowSpin,
@@ -373,7 +371,6 @@ local function loadConfig(applyUi)
                         end
                         -- Fast Mode (Instant Lock) dinonaktifkan pasca update game (Taps = 0); selalu gunakan Mode Natural
                         State.fishNatural = true
-                        if type(u.evInstantE) == "boolean" then State.ev.instantE = u.evInstantE end
                         if type(u.evGiftEsp) == "boolean" then State.ev.giftEsp = u.evGiftEsp end
                         if type(u.evAutoAccept) == "boolean" then State.ev.autoAcceptGift = u.evAutoAccept end
                         if type(u.evAntiSnow) == "boolean" then State.ev.antiSnowSpin = u.evAntiSnow end
@@ -4580,7 +4577,6 @@ end
 local stopEventAll
 do
     local eventPage = tabPages["EVENT"]
-    local ProximityPromptService = game:GetService("ProximityPromptService")
     local BEACH_DROP_CENTER = Vector3.new(140, 8, -320)
 
     local function getGiftFolder()
@@ -5095,28 +5091,12 @@ do
             return false
         end
 
-        -- 1. Jika Instant E aktif, nolkan HoldDuration sebelum trigger cepat
-        if State.ev.instantE and prompt.HoldDuration > 0 then
-            pcall(function() prompt.HoldDuration = 0 end)
-        end
-
-        -- 2. Coba fireproximityprompt cepat terlebih dulu
-        if type(fireproximityprompt) == "function" then
-            pcall(fireproximityprompt, prompt)
-            local t0 = tick()
-            local quickWait = State.ev.instantE and 0.22 or 0.36
-            while (tick() - t0) < quickWait and State.ev.autoFarmGift and not State.unloading do
-                if isClaimDone() then return true end
-                task.wait(0.05)
-            end
-        end
-
-        -- 3. Fallback hold penuh sesuai HoldDuration (jika server validasi durasi hold!)
+        -- Hold penuh sesuai HoldDuration prompt dari server (3 detik untuk ClaimPrompt/BigOpenPrompt)
         if not isClaimDone() and State.ev.autoFarmGift and not State.unloading and isCharReady() then
-            local holdDur = State.ev.instantE and 0.05 or math.clamp(prompt.HoldDuration or 3.0, 0.2, 6.0)
+            local holdDur = math.clamp(prompt.HoldDuration or 3.0, 0.2, 6.0)
             pcall(function() prompt:InputHoldBegin() end)
             local t1 = tick()
-            while (tick() - t1) < (holdDur + 0.30) and State.ev.autoFarmGift and not State.unloading and isCharReady() do
+            while (tick() - t1) < (holdDur + 0.35) and State.ev.autoFarmGift and not State.unloading and isCharReady() do
                 if isClaimDone() then break end
                 local curPos = getGiftPos(gift)
                 if curPos and (HRP.Position - curPos).Magnitude > (prompt.MaxActivationDistance + 1.5) then
@@ -5125,7 +5105,7 @@ do
                 task.wait(0.06)
             end
             pcall(function() prompt:InputHoldEnd() end)
-            task.wait(State.ev.instantE and 0.08 or 0.18)
+            task.wait(0.18)
         end
 
         return isClaimDone()
@@ -5224,18 +5204,16 @@ do
 
                         if res == "arrived" and LocalPlayer:GetAttribute("HoldingGift") == true then
                             local tHrp = targetPlr.Character and targetPlr.Character:FindFirstChild("HumanoidRootPart")
-                            local giveCd = State.ev.instantE and 0.65 or 1.8
-                            if tHrp and (HRP.Position - tHrp.Position).Magnitude <= 9.8 and (tick() - State.ev.lastGiveAt) >= giveCd then
+                            if tHrp and (HRP.Position - tHrp.Position).Magnitude <= 9.8 and (tick() - State.ev.lastGiveAt) >= 1.8 then
                                 State.ev.lastGiveAt = tick()
                                 local givePP = tHrp:FindFirstChild("GiveGiftPrompt")
                                 if givePP and type(fireproximityprompt) == "function" then
-                                    if State.ev.instantE then pcall(function() givePP.HoldDuration = 0 end) end
                                     pcall(fireproximityprompt, givePP)
                                 else
                                     local rem = getChristmasRemote()
                                     if rem then pcall(function() rem:FireServer("Give") end) end
                                 end
-                                task.wait(State.ev.instantE and 0.20 or 0.45)
+                                task.wait(0.45)
                             else
                                 task.wait(0.18)
                             end
@@ -5377,114 +5355,18 @@ do
     end))
 
     -- -------------------------------------------------
-    -- INSTANT E (NO HOLD / NO CLIENT CD) — EVENT-DRIVEN 0 LAG
-    -- -------------------------------------------------
-    local origHoldMap = setmetatable({}, { __mode = "k" })
-    local watchedPrompts = setmetatable({}, { __mode = "k" })
-    local instantEConns = {}
-    local instantEFireLock = setmetatable({}, { __mode = "k" })
-
-    local function patchPromptInstant(prompt)
-        if not State.ev.instantE or State.unloading then return end
-        if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Parent then return end
-        if origHoldMap[prompt] == nil then
-            origHoldMap[prompt] = prompt.HoldDuration
-        end
-        if prompt.HoldDuration > 0 then
-            pcall(function() prompt.HoldDuration = 0 end)
-        end
-        if not watchedPrompts[prompt] then
-            local conn = prompt:GetPropertyChangedSignal("HoldDuration"):Connect(function()
-                if State.ev.instantE and not State.unloading and prompt.Parent and prompt.HoldDuration > 0 then
-                    pcall(function() prompt.HoldDuration = 0 end)
-                end
-            end)
-            watchedPrompts[prompt] = conn
-            table.insert(instantEConns, conn)
-        end
-    end
-
-    local function stopInstantE()
-        disconnectList(instantEConns)
-        table.clear(watchedPrompts)
-        for prompt, origDur in pairs(origHoldMap) do
-            if prompt and prompt.Parent and type(origDur) == "number" then
-                pcall(function() prompt.HoldDuration = origDur end)
-            end
-        end
-        table.clear(origHoldMap)
-    end
-
-    local function startInstantE()
-        stopInstantE()
-        if not State.ev.instantE or State.unloading then return end
-
-        -- 1. Tangkap SEMUA ProximityPrompt begitu muncul di layar (0 lag, tidak scan seluruh workspace!)
-        table.insert(instantEConns, ProximityPromptService.PromptShown:Connect(function(prompt)
-            patchPromptInstant(prompt)
-        end))
-
-        -- 2. Safety net: jika ada prompt yang sempat mulai hold, langsung trigger instan tanpa jeda
-        table.insert(instantEConns, ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
-            if not State.ev.instantE or State.unloading then return end
-            patchPromptInstant(prompt)
-            local now = os.clock()
-            local last = instantEFireLock[prompt] or 0
-            if (now - last) < 0.08 then return end
-            instantEFireLock[prompt] = now
-            if type(fireproximityprompt) == "function" then
-                pcall(fireproximityprompt, prompt)
-            else
-                pcall(function() prompt:InputHoldEnd() end)
-            end
-        end))
-
-        -- 3. Patch instan prompt ringan yang sudah ada di folder event/stand/player (skip WinterDeco besar!)
-        local cg = getGiftFolder()
-        if cg then
-            for _, d in ipairs(cg:GetDescendants()) do
-                if d:IsA("ProximityPrompt") then patchPromptInstant(d) end
-            end
-            table.insert(instantEConns, cg.DescendantAdded:Connect(function(d)
-                if d:IsA("ProximityPrompt") then patchPromptInstant(d) end
-            end))
-        end
-        local wd = workspace:FindFirstChild("WinterDeco")
-        local sd = wd and wd:FindFirstChild("SantaDialog")
-        if sd then
-            for _, d in ipairs(sd:GetChildren()) do
-                if d:IsA("ProximityPrompt") then patchPromptInstant(d) end
-            end
-        end
-        for _, plr in ipairs(Players:GetPlayers()) do
-            local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-            local gp = hrp and hrp:FindFirstChild("GiveGiftPrompt")
-            if gp then patchPromptInstant(gp) end
-        end
-    end
-
-    UI.syncInstantE = function()
-        if State.ev.instantE then startInstantE() else stopInstantE() end
-    end
-
-    -- -------------------------------------------------
     -- TOGGLES, MOVE MODE & QUICK ACTIONS
     -- -------------------------------------------------
-    createToggleRow(eventPage, 71, "Auto Farm Gift", "Ambil kado Santa terus antar ke target", "EvAutoFarm", function(on)
+    createToggleRow(eventPage, 73, "Auto Farm Gift", "Ambil kado Santa terus antar ke target", "EvAutoFarm", function(on)
         if on then startAutoFarmGift() else stopAutoFarmGift() end
-    end, 33)
+    end, 37)
 
-    createToggleRow(eventPage, 107, "Instant E", "Gak usah tahan tombol E, langsung kebuka", "EvInstantE", function(on)
-        State.ev.instantE = on
-        if on then startInstantE() else stopInstantE() end
-    end, 33)
-
-    createToggleRow(eventPage, 143, "ESP Kado & Target", "Tandain lokasi kado sama target antar", "EvGiftEsp", function(on)
+    createToggleRow(eventPage, 115, "ESP Kado & Target", "Tandain lokasi kado sama target antar", "EvGiftEsp", function(on)
         State.ev.giftEsp = on
         if not on then clearAllEventEsp() else updateEventHudAndEsp() end
-    end, 33)
+    end, 37)
 
-    createToggleRow(eventPage, 179, "Auto Terima Kado", "Langsung terima kalau dikasih kado (+CP)", "EvAutoAccept", function(on)
+    createToggleRow(eventPage, 157, "Auto Terima Kado", "Langsung terima kalau dikasih kado (+CP)", "EvAutoAccept", function(on)
         State.ev.autoAcceptGift = on
         if on then
             local hud = PlayerGui:FindFirstChild("ChristmasHud")
@@ -5493,23 +5375,23 @@ do
                 acceptPendingOffer(0.25)
             end
         end
-    end, 33)
+    end, 37)
 
-    createToggleRow(eventPage, 215, "Anti Kena Salju", "Langsung bangun kalau dilempar bola salju", "EvAntiSnow", function(on)
+    createToggleRow(eventPage, 199, "Anti Kena Salju", "Langsung bangun kalau dilempar bola salju", "EvAntiSnow", function(on)
         State.ev.antiSnowSpin = on
         if on and LocalPlayer:GetAttribute("SnowSpin") == true then
             recoverSnowSpinNow()
         end
-    end, 33)
+    end, 37)
 
-    createToggleRow(eventPage, 251, "Ikut Big Gift (2P)", "Ikut buka kado gede bareng orang lain", "EvIncludeBig", function(on)
+    createToggleRow(eventPage, 241, "Ikut Big Gift (2P)", "Ikut buka kado gede bareng orang lain", "EvIncludeBig", function(on)
         State.ev.includeBigGift = on
-    end, 33)
+    end, 37)
 
     local evMoveBtn, _, evMoveAccent = createSelectorBtn(
-        eventPage, 288, "Jalan: Biasa (Aman)", C.MINT, C.MINT
+        eventPage, 284, "Jalan: Biasa (Aman)", C.MINT, C.MINT
     )
-    evMoveBtn.Size = UDim2.new(1, -24, 0, 24)
+    evMoveBtn.Size = UDim2.new(1, -24, 0, 26)
 
     local function syncEvMoveBtnVisual()
         if State.ev.moveMode == "TP" then
@@ -5576,7 +5458,6 @@ do
 
     stopEventAll = function()
         stopAutoFarmGift()
-        stopInstantE()
         clearAllEventEsp()
         disconnectList(State.ev.conns)
     end
@@ -5806,8 +5687,6 @@ do
         if State.toggleSetters["AntiGP"] then State.toggleSetters["AntiGP"](State.antiGamepassActive, true) end
         if State.toggleSetters["FishNatural"] then State.toggleSetters["FishNatural"](State.fishNatural, true) end
         if UI.syncSpeedBtnVisual then UI.syncSpeedBtnVisual() end
-        if State.toggleSetters["EvInstantE"] then State.toggleSetters["EvInstantE"](State.ev.instantE, true) end
-        if UI.syncInstantE then UI.syncInstantE() end
         if State.toggleSetters["EvGiftEsp"] then State.toggleSetters["EvGiftEsp"](State.ev.giftEsp, true) end
         if State.toggleSetters["EvAutoAccept"] then State.toggleSetters["EvAutoAccept"](State.ev.autoAcceptGift, true) end
         if State.toggleSetters["EvAntiSnow"] then State.toggleSetters["EvAntiSnow"](State.ev.antiSnowSpin, true) end
@@ -6128,6 +6007,163 @@ local function facePositionSafe(targetPos)
     if flatDelta.Magnitude > 0.05 then
         HRP.CFrame = CFrame.lookAt(hrpPos, Vector3.new(targetPos.X, hrpPos.Y, targetPos.Z))
     end
+end
+
+local DialSolver = {
+    N = 360,
+    TAU = math.pi * 2,
+    sinT = nil,
+    cosT = nil,
+    cachedSize = 0,
+    nOff1 = nil,
+    nOff2 = nil,
+    zOff = nil,
+}
+
+function DialSolver.ensureTrig()
+    if DialSolver.sinT then return end
+    local N = DialSolver.N
+    local sinT, cosT = table.create(N), table.create(N)
+    for k = 1, N do
+        local th = DialSolver.TAU * ((k - 1) / N)
+        sinT[k] = math.sin(th)
+        cosT[k] = math.cos(th)
+    end
+    DialSolver.sinT = sinT
+    DialSolver.cosT = cosT
+end
+
+function DialSolver.ensureOffsets(S)
+    DialSolver.ensureTrig()
+    if DialSolver.cachedSize == S and DialSolver.zOff then return end
+    local N = DialSolver.N
+    local sinT, cosT = DialSolver.sinT, DialSolver.cosT
+    local nOff1, nOff2, zOff = table.create(N), table.create(N), table.create(N)
+    local cx, cy = S * 0.5, S * 0.5
+    local rn1, rn2, rz = S * 0.23, S * 0.27, S * 0.3924
+    for k = 1, N do
+        local s, c = sinT[k], cosT[k]
+        local x1 = math.clamp(math.floor(cx + rn1 * s), 0, S - 1)
+        local y1 = math.clamp(math.floor(cy - rn1 * c), 0, S - 1)
+        nOff1[k] = (y1 * S + x1) * 4
+        local x2 = math.clamp(math.floor(cx + rn2 * s), 0, S - 1)
+        local y2 = math.clamp(math.floor(cy - rn2 * c), 0, S - 1)
+        nOff2[k] = (y2 * S + x2) * 4
+        local xz = math.clamp(math.floor(cx + rz * s), 0, S - 1)
+        local yz = math.clamp(math.floor(cy - rz * c), 0, S - 1)
+        zOff[k] = (yz * S + xz) * 4
+    end
+    DialSolver.cachedSize = S
+    DialSolver.nOff1 = nOff1
+    DialSolver.nOff2 = nOff2
+    DialSolver.zOff = zOff
+end
+
+function DialSolver.circDist(a, b)
+    local d = (a - b) % 1
+    return d > 0.5 and (1 - d) or d
+end
+
+function DialSolver.findEditableCanvas(zone)
+    if not zone then return nil, nil end
+    for _, ch in ipairs(zone:GetChildren()) do
+        if ch:IsA("ImageLabel") then
+            local okIc, ic = pcall(function() return ch.ImageContent end)
+            local obj = okIc and ic and ic.Object or nil
+            if obj and obj:IsA("EditableImage") then
+                return obj, ch
+            end
+        end
+    end
+    return nil, nil
+end
+
+function DialSolver.readEditableDial(canvas)
+    if not canvas then return nil, nil end
+    local okSz, sz = pcall(function() return canvas.Size end)
+    if not okSz or not sz then return nil, nil end
+    local S, SH = math.round(sz.X), math.round(sz.Y)
+    if S < 64 or S ~= SH then return nil, nil end
+    local okBuf, buf = pcall(function() return canvas:ReadPixelsBuffer(Vector2.zero, Vector2.new(S, S)) end)
+    if not okBuf or not buf or buffer.len(buf) < (S * S * 4) then
+        return nil, nil
+    end
+
+    DialSolver.ensureOffsets(S)
+    local N = DialSolver.N
+    local sinT, cosT = DialSolver.sinT, DialSolver.cosT
+    local nOff1, nOff2, zOff = DialSolver.nOff1, DialSolver.nOff2, DialSolver.zOff
+    local readu8 = buffer.readu8
+
+    -- Sample inner stem radii [0.23, 0.27] * Size, completely inside zone ring [0.36, 0.4248] * Size
+    local sx, sy, nw = 0, 0, 0
+    for k = 1, N do
+        local o1 = nOff1[k]
+        local r1, g1, b1, a1 = readu8(buf, o1), readu8(buf, o1 + 1), readu8(buf, o1 + 2), readu8(buf, o1 + 3)
+        local o2 = nOff2[k]
+        local r2, g2, b2, a2 = readu8(buf, o2), readu8(buf, o2 + 1), readu8(buf, o2 + 2), readu8(buf, o2 + 3)
+        local w = 0
+        if a1 >= 150 and r1 >= 165 and g1 <= 105 and b1 <= 105 then w += (r1 - g1) end
+        if a2 >= 150 and r2 >= 165 and g2 <= 105 and b2 <= 105 then w += (r2 - g2) end
+        if w > 0 then
+            sx += sinT[k] * w
+            sy += cosT[k] * w
+            nw += 1
+        end
+    end
+    if nw == 0 then return nil, nil end
+    local needle = (math.atan2(sx, sy) / DialSolver.TAU) % 1
+
+    -- Scan target arc on ring midpoint (0.3924 * Size), using alpha so decoy GoldColor changes cannot mask Zone
+    local inZ = table.create(N, false)
+    for k = 1, N do
+        if DialSolver.circDist((k - 1) / N, needle) >= 0.015 then
+            if readu8(buf, zOff[k] + 3) >= 140 then
+                inZ[k] = true
+            end
+        end
+    end
+    for k = 1, N do
+        if not inZ[k] and DialSolver.circDist((k - 1) / N, needle) < 0.015 then
+            local kPrev = ((k - 8) % N) + 1
+            local kNext = ((k + 6) % N) + 1
+            if inZ[kPrev] and inZ[kNext] then
+                inZ[k] = true
+            end
+        end
+    end
+
+    local bestStart, bestLen, curStart, curLen = 0, 0, 0, 0
+    for i = 1, N * 2 do
+        local k = ((i - 1) % N) + 1
+        if inZ[k] then
+            if curLen == 0 then curStart = i end
+            curLen += 1
+            if curStart <= N and curLen <= N and curLen > bestLen then
+                bestLen = curLen
+                bestStart = curStart
+            end
+        else
+            curLen = 0
+        end
+    end
+    if bestLen < math.floor(N * 0.08) or bestLen > math.ceil(N * 0.17) then
+        return needle, nil
+    end
+
+    local sAng = ((bestStart - 1) % N) / N
+    local eAng = ((bestStart + bestLen - 1) % N) / N
+    local dS, dE = DialSolver.circDist(sAng, needle), DialSolver.circDist(eAng, needle)
+    local zoneAng
+    if dS > 0.02 and dE > 0.02 then
+        local zFromE = (eAng - 0.125) % 1
+        zoneAng = (sAng + (((zFromE - sAng + 0.5) % 1) - 0.5) * 0.5) % 1
+    elseif dE >= dS then
+        zoneAng = (eAng - 0.125) % 1
+    else
+        zoneAng = sAng
+    end
+    return needle, zoneAng
 end
 
 local function disconnectMineDialConn()
@@ -6489,26 +6525,13 @@ local function startMining(preserveZone)
                     local goodArc    = zone and zone:FindFirstChild("GoodArc")
                     local perfectArc = zone and zone:FindFirstChild("PerfectArc")
                     local needle     = holder:FindFirstChild("Needle")
-                    if not (needle and goodArc and perfectArc) then
-                        for _ = 1, 12 do
-                            if not holder.Parent or not holder.Visible or not State.isMining then break end
-                            task.wait(0.02)
-                            dial       = dial or holder:FindFirstChild("Dial")
-                            zone       = zone or holder:FindFirstChild("Zone")
-                            goodArc    = zone and zone:FindFirstChild("GoodArc")
-                            perfectArc = zone and zone:FindFirstChild("PerfectArc")
-                            needle     = needle or holder:FindFirstChild("Needle")
-                            if needle and goodArc and perfectArc then break end
-                        end
-                        if holder.Parent and holder.Visible and not (needle and goodArc and perfectArc) and UI.reportRuntimeBreak then
-                            UI.reportRuntimeBreak("Mining", "Tampilan dial mining berubah habis game update, auto mining gak bisa baca jarum.")
-                        end
-                    end
                     local progress   = holder:FindFirstChild("Progress")
                     local fill       = progress and progress:FindFirstChild("Fill")
                     local center     = holder:FindFirstChild("Center")
                     local feedback   = center and center:FindFirstChild("Feedback")
 
+                    local dialOpenedAt   = os.clock()
+                    local dialBreakSent  = false
                     local lastSwingAt    = 0
                     local lastRotAt      = os.clock()
                     local smoothDt       = 0.016
@@ -6516,7 +6539,7 @@ local function startMining(preserveZone)
                     local lastAimChk     = tick()
                     local cracked        = false
                     local natNextPerfect = false
-                    local natTargetDeg   = -2.0
+                    local natTargetRev   = 0.004
                     local natCdJitter    = 0
                     local natStreakType  = nil
                     local natStreakCount = 0
@@ -6538,21 +6561,68 @@ local function startMining(preserveZone)
                         end
                         natNextPerfect = pickPerf
                         if pickPerf then
-                            -- Acak sudut di dalam zona Perfect [-5.2°, +1.5°] (tetap 100% aman dari MISS +7.56°)
-                            natTargetDeg = -5.2 + math.random() * 6.7
+                            -- Variasi start window di dalam zona Perfect [-0.004, +0.030] rev
+                            natTargetRev = math.random(0, 11) / 1000
                         else
-                            -- Acak sudut di dalam zona Good [-22.0°, +4.5°] relatif GoodArc (variasi early/mid/late Good)
-                            natTargetDeg = -22.0 + math.random() * 26.5
+                            -- Variasi start window di dalam zona Good (+0.030, +0.133] rev
+                            natTargetRev = 0.037 + math.random() * 0.052
                         end
                         natCdJitter = math.random(0, 65) / 1000
                     end
                     rollNaturalSwing()
 
-                    -- Hook langsung perubahan needle.Rotation (sinkron tepat setelah MiningLocalScript.OnRenderStep,
-                    -- menghilangkan lag 1 frame LIFO RenderStepped yang dulu menyebabkan MISS di sisi +5.8°)
+                    local function shouldSwingPhase(rel)
+                        local stepPerFrame = math.clamp(smoothDt, 0.004, 0.08) * 0.85
+                        local mode = State.speedMode
+                        if mode == "NATURAL" then
+                            if natNextPerfect then
+                                if rel >= natTargetRev and rel <= 0.027 then return true end
+                                if stepPerFrame > 0.024 and rel > 0.027 and rel <= 0.115 then return true end
+                            else
+                                if rel >= natTargetRev and rel <= 0.118 then return true end
+                            end
+                            return false
+                        end
+                        local wantPerf = (mode == "FAST") or (mode == "AUTO" and aimPerfect)
+                        if wantPerf then
+                            -- Perfect game window: [-0.004, +0.030]; pakai [-0.001, +0.027] agar 100% akurat & aman dari MISS
+                            if rel >= -0.001 and rel <= 0.027 then return true end
+                            if stepPerFrame > 0.024 and rel > 0.027 and rel <= 0.115 then return true end
+                        else
+                            -- Mode Good: [+0.038, +0.115] agar stabil GOOD tanpa menyentuh Perfect atau MISS
+                            if rel >= 0.038 and rel <= 0.115 then return true end
+                        end
+                        return false
+                    end
+
+                    -- Attach ke EditableImage dial baru (Zone.<RandomName>) maupun fallback Frames (GoodArc/PerfectArc/Needle)
                     disconnectMineDialConn()
-                    if needle and goodArc and perfectArc then
-                        State.mineDialConn = needle:GetPropertyChangedSignal("Rotation"):Connect(function()
+                    local zoneCanvas, zoneCanvasLbl = nil, nil
+                    local function tryAttachMineDial()
+                        if State.mineDialConn then return true end
+                        dial       = dial or holder:FindFirstChild("Dial")
+                        zone       = zone or holder:FindFirstChild("Zone")
+                        goodArc    = zone and zone:FindFirstChild("GoodArc") or nil
+                        perfectArc = zone and zone:FindFirstChild("PerfectArc") or nil
+                        needle     = holder:FindFirstChild("Needle")
+                        zoneCanvas, zoneCanvasLbl = DialSolver.findEditableCanvas(zone)
+
+                        local hasFrames = (needle and goodArc and perfectArc) ~= nil
+                        local hasCanvas = (zoneCanvas and zoneCanvasLbl) ~= nil
+                        if not hasCanvas and not hasFrames then
+                            return false
+                        end
+                        if hasCanvas then
+                            local okTest, tN, _ = pcall(function() return DialSolver.readEditableDial(zoneCanvas) end)
+                            if not okTest and not hasFrames then
+                                zoneCanvas, zoneCanvasLbl = nil, nil
+                                return false
+                            end
+                            local _ = tN
+                        end
+
+                        lastRotAt = os.clock()
+                        State.mineDialConn = RunService.RenderStepped:Connect(function()
                             if not State.isMining or State.tempPauseMine or cracked then return end
                             if not holder.Parent or not holder.Visible or State.currentTarget ~= crystal then return end
 
@@ -6563,46 +6633,26 @@ local function startMining(preserveZone)
                                 smoothDt = smoothDt * 0.7 + dt * 0.3
                             end
 
-                            -- Hormati cooldown normal (0.605s + jitter halus di mode Natural) & penalti miss game
-                            local minCd = (State.speedMode == "NATURAL") and (0.605 + natCdJitter) or 0.605
+                            -- Hormati cooldown game (0.6s) + penalti early miss (Dial Transparency = 0.6)
+                            local minCd = (State.speedMode == "NATURAL") and (0.625 + natCdJitter) or 0.625
                             if (nowClk - lastSwingAt) < minCd then return end
                             if dial and dial.BackgroundTransparency > 0.45 then return end
 
-                            -- Game eval (MiningLocalScript):
-                            -- Perfect = PerfectArc [-6.12°, +6.12°], early Good = [-43.2°, -6.12°), MISS cliff = +7.56°!
-                            local shouldSwing = false
-                            if State.speedMode == "NATURAL" then
-                                if natNextPerfect then
-                                    local sd = angleDeltaDeg(needle.Rotation, perfectArc.Rotation)
-                                    if sd >= natTargetDeg and sd <= 2.5 then
-                                        shouldSwing = true
-                                    elseif smoothDt * 306 > 7.8 and sd >= -10.5 and sd < natTargetDeg and (sd + smoothDt * 306) > 2.5 then
-                                        shouldSwing = true
-                                    end
-                                else
-                                    local sdGood = angleDeltaDeg(needle.Rotation, goodArc.Rotation)
-                                    if sdGood >= natTargetDeg and sdGood <= 6.5 then
-                                        shouldSwing = true
-                                    end
+                            local rel = nil
+                            if zoneCanvas and (not zoneCanvasLbl or zoneCanvasLbl.Parent ~= zone) then
+                                zoneCanvas, zoneCanvasLbl = DialSolver.findEditableCanvas(zone)
+                            end
+                            if zoneCanvas and zoneCanvasLbl and zoneCanvasLbl.Parent == zone then
+                                local nNorm, zNorm = DialSolver.readEditableDial(zoneCanvas)
+                                if nNorm and zNorm then
+                                    rel = ((nNorm - zNorm + 0.5) % 1) - 0.5
                                 end
-                            elseif aimPerfect then
-                                -- Jendela asimetris [-5.7°, +2.5°]: 100% Perfect di FPS normal & margin aman ~16.5ms dari MISS.
-                                local sd = angleDeltaDeg(needle.Rotation, perfectArc.Rotation)
-                                if sd >= -5.7 and sd <= 2.5 then
-                                    shouldSwing = true
-                                elseif smoothDt * 306 > 7.8 and sd >= -10.5 and sd < -5.7 and (sd + smoothDt * 306) > 2.5 then
-                                    -- Fallback aman FPS rendah (<40 FPS): ambil Good aman daripada skip/miss
-                                    shouldSwing = true
-                                end
-                            else
-                                -- Mode GOOD (stealth): [-16°, +6°] relatif GoodArc (100% Good, tidak nyentuh Miss/Perfect)
-                                local sdGood = angleDeltaDeg(needle.Rotation, goodArc.Rotation)
-                                if sdGood >= -16.0 and sdGood <= 6.0 then
-                                    shouldSwing = true
-                                end
+                            elseif needle and needle.Parent and goodArc and goodArc.Parent and goodArc.GroupTransparency <= 0.5 then
+                                local zoneDeg = (goodArc.Rotation - 22.5) % 360
+                                rel = angleDeltaDeg(needle.Rotation, zoneDeg) / 360
                             end
 
-                            if shouldSwing then
+                            if rel and shouldSwingPhase(rel) then
                                 lastSwingAt = nowClk
                                 if State.speedMode == "NATURAL" then
                                     rollNaturalSwing()
@@ -6611,10 +6661,22 @@ local function startMining(preserveZone)
                                 pcall(function() pickaxe:Activate() end)
                             end
                         end)
+                        return true
                     end
+
+                    tryAttachMineDial()
 
                     -- Loop ringan untuk pantau progress UI (tanpa spam 4 Tween/frame!) & deteksi CRACKED
                     while State.isMining and not State.tempPauseMine and holder.Parent and holder.Visible do
+                        if not State.mineDialConn then
+                            if not tryAttachMineDial() and not dialBreakSent and (os.clock() - dialOpenedAt) >= 3.5 then
+                                dialBreakSent = true
+                                if UI.reportRuntimeBreak then
+                                    UI.reportRuntimeBreak("Mining", "Tampilan dial mining berubah habis game update, auto mining gak bisa baca jarum.")
+                                end
+                            end
+                        end
+
                         if State.currentTarget ~= crystal then
                             if State.antiLostStreak then
                                 -- Tetap selesaikan batu aktif agar tidak memicu penalti keluar tengah minigame (FarmWarning)
@@ -7144,6 +7206,18 @@ UI.closeBtn.MouseButton1Click:Connect(function() unload(false) end)
 trackConn(UserInputService.InputBegan:Connect(function(i, gp)
     if gp or UserInputService:GetFocusedTextBox() then return end
     if i.KeyCode == Enum.KeyCode.F then
+        -- Jangan bentrok sama prompt F kado Santa kalau lagi dekat SantaGift
+        local cg = workspace:FindFirstChild("ChristmasGifts")
+        if cg and HRP and HRP.Parent then
+            for _, g in ipairs(cg:GetChildren()) do
+                if g:IsA("Model") then
+                    local ok, cf = pcall(function() return g:GetPivot() end)
+                    if ok and cf and (cf.Position - HRP.Position).Magnitude <= 13 then
+                        return
+                    end
+                end
+            end
+        end
         toggleMiningAction()
     elseif i.KeyCode == Enum.KeyCode.Equals then
         local nextState = not State.espEnabled
@@ -7209,4 +7283,3 @@ if UI.runCompatAudit then
     end)
 end
 print("[Xill HUB] Siap dipakai (Indo Hangout v" .. tostring(game.PlaceVersion) .. ", UI: " .. tostring(State.guiParentKind) .. ")")
-
